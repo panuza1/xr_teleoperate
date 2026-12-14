@@ -365,3 +365,10 @@ Run one fixed-base simulator step sequence without a viewer using
 `python3 simulate_python/h1_inspire_sim.py --robot H1 --headless --steps 100`
 (replace `H1` with `H1_2`). VRTRIX UDP hand input remains simulation-only;
 these commands do not validate physical Quest or glove hardware.
+
+Run the H1/H1-2 recording, VRTRIX freshness/mapping, tracking fallback, and
+G1 lifecycle regressions from the `xr_teleoperate` root:
+
+```bash
+python3 -m unittest teleop.test_h1_readiness teleop.test_h1_recording teleop.utils.test_vrtrix_glove teleop.utils.test_xr_tracking_fallback teleop.robot_control.test_arm_controller_shutdown teleop.robot_control.test_arm_only_message_equivalence teleop.test_controller_locomotion
+```
