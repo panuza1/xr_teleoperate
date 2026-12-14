@@ -5,9 +5,6 @@ import argparse
 import importlib.metadata
 import sys
 import time
-import json
-import math
-import socket
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "televuer" / "src"))
@@ -15,6 +12,7 @@ sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 from televuer import BODY_JOINT_INDEX, TeleVuerWrapper
 from teleop.utils.controller_locomotion import controller_input_fresh, controller_velocity
+from teleop.utils.vrtrix_glove import glove_sample_fresh, open_glove_socket, receive_latest_glove_sample
 import vuer
 
 
@@ -34,9 +32,7 @@ def main():
     if args.glove_port is not None:
         if not 1 <= args.glove_port <= 65535:
             parser.error("--glove-port must be between 1 and 65535")
-        glove_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        glove_socket.bind(("0.0.0.0", args.glove_port))
-        glove_socket.setblocking(False)
+        glove_socket = open_glove_socket(args.glove_port)
 
     print(f"Input mode: {args.input_mode.upper()} | Locomotion source: {args.locomotion_input.upper()}", flush=True)
     if args.debug_xr_events:
@@ -59,22 +55,9 @@ def main():
             data = tv.get_tele_data()
             now = time.monotonic()
             if glove_socket is not None:
-                while True:
-                    try:
-                        packet, _ = glove_socket.recvfrom(65535)
-                    except BlockingIOError:
-                        break
-                    try:
-                        sample = json.loads(packet)
-                        fingers = {name: sample[name] for name in ("thumb", "index", "middle", "ring", "pinky")}
-                        if sample.get("hand") not in ("left", "right") or not isinstance(sample.get("timestamp"), (int, float)) or isinstance(sample.get("timestamp"), bool) or not math.isfinite(sample["timestamp"]):
-                            continue
-                        if any(not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) for value in fingers.values()):
-                            continue
-                    except (ValueError, TypeError, KeyError, UnicodeDecodeError):
-                        continue
-                    glove_values = (sample["hand"], fingers)
-                    glove_updated_at = now
+                glove_values, glove_updated_at = receive_latest_glove_sample(
+                    glove_socket, glove_updated_at, glove_values, now
+                )
             body_age = now - data.body_data_updated_at if data.body_data_updated_at else float("inf")
             left_age = now - data.left_controller_data_updated_at if data.left_controller_data_updated_at else float("inf")
             right_age = now - data.right_controller_data_updated_at if data.right_controller_data_updated_at else float("inf")
@@ -90,7 +73,7 @@ def main():
                 f"LEFT CONTROLLER: {'active' if controller_input_fresh(data, now, 'left') else 'stale'} ({left_age:.3f}s) | "
                 f"RIGHT CONTROLLER: {'active' if controller_input_fresh(data, now, 'right') else 'stale'} ({right_age:.3f}s) | "
                 f"LEFT JOYSTICK: {data.left_ctrl_thumbstickValue} | RIGHT JOYSTICK: {data.right_ctrl_thumbstickValue} | "
-                + (f"GLOVE: {'active' if 0.0 <= now - glove_updated_at < 0.5 else 'stale'} "
+                + (f"GLOVE: {'active' if glove_sample_fresh(glove_updated_at, now) else 'stale'} "
                    f"({now - glove_updated_at:.3f}s) {glove_values[0]} {glove_values[1]} | " if glove_socket is not None and glove_updated_at is not None else
                    ("GLOVE: stale (waiting) | " if glove_socket is not None else ""))
                 + f"Move(vx={vx:+.3f}, vy={vy:+.3f}, vyaw={vyaw:+.3f})",

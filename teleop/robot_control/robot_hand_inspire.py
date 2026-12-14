@@ -17,15 +17,21 @@ kTopicInspireDFXState = "rt/inspire/state"
 
 class Inspire_Controller_DFX:
     def __init__(self, left_hand_array, right_hand_array, dual_hand_data_lock = None, dual_hand_state_array = None,
-                       dual_hand_action_array = None, fps = 100.0, Unit_Test = False, simulation_mode = False, xr_motion_data_ready_in = None):
+                       dual_hand_action_array = None, fps = 100.0, Unit_Test = False, simulation_mode = False, xr_motion_data_ready_in = None,
+                       glove_input = False, glove_hand_in = None, glove_updated_at_in = None, glove_authorized_in = None):
         logger_mp.info("Initialize Inspire_Controller_DFX...")
         self.fps = fps
         self.Unit_Test = Unit_Test
         self.simulation_mode = simulation_mode
+        self.glove_input = glove_input
+        if self.glove_input and not self.simulation_mode:
+            raise ValueError("VRTRIX glove control is simulation-only")
         self._state_ready = threading.Event()
         self._stop_event = Event()
         self.hand_control_worker = None
-        if not self.Unit_Test:
+        if self.glove_input:
+            self.hand_retargeting = None
+        elif not self.Unit_Test:
             self.hand_retargeting = HandRetargeting(HandType.INSPIRE_HAND)
         else:
             self.hand_retargeting = HandRetargeting(HandType.INSPIRE_HAND_Unit_Test)
@@ -47,7 +53,8 @@ class Inspire_Controller_DFX:
         # stays in-process; preserve the existing real-robot process behavior.
         worker = threading.Thread if self.simulation_mode else Process
         self.hand_control_worker = worker(target=self.control_process, args=(left_hand_array, right_hand_array,  self.left_hand_state_array, self.right_hand_state_array,
-                                                                          dual_hand_data_lock, dual_hand_state_array, dual_hand_action_array, xr_motion_data_ready_in, self._stop_event))
+                                                                          dual_hand_data_lock, dual_hand_state_array, dual_hand_action_array, xr_motion_data_ready_in, self._stop_event,
+                                                                          glove_input, glove_hand_in, glove_updated_at_in, glove_authorized_in))
         self.hand_control_worker.daemon = True
         self.hand_control_worker.start()
 
@@ -88,7 +95,8 @@ class Inspire_Controller_DFX:
     
     def control_process(self, left_hand_array, right_hand_array, left_hand_state_array, right_hand_state_array,
                               dual_hand_data_lock = None, dual_hand_state_array = None, dual_hand_action_array = None, xr_motion_data_ready_in = None,
-                              stop_event = None):
+                              stop_event = None, glove_input = False, glove_hand_in = None,
+                              glove_updated_at_in = None, glove_authorized_in = None):
 
         left_q_target  = np.full(Inspire_Num_Motors, 1.0)
         right_q_target = np.full(Inspire_Num_Motors, 1.0)
@@ -105,6 +113,42 @@ class Inspire_Controller_DFX:
         try:
             while stop_event is None or not stop_event.is_set():
                 start_time = time.time()
+                if glove_input:
+                    authorized = bool(glove_authorized_in.value) if glove_authorized_in is not None else False
+                    glove_updated_at = glove_updated_at_in.value if glove_updated_at_in is not None else 0.0
+                    glove_hand = glove_hand_in.value if glove_hand_in is not None else 0
+                    from teleop.utils.vrtrix_glove import glove_command_allowed
+                    if not glove_command_allowed(authorized, glove_hand, glove_updated_at):
+                        # No glove-derived output is sent before startup authorization,
+                        # while waiting for input, or after input becomes stale.
+                        if stop_event is None:
+                            time.sleep(1.0 / self.fps)
+                        else:
+                            stop_event.wait(1.0 / self.fps)
+                        continue
+                    source = left_hand_array if glove_hand == 1 else right_hand_array
+                    with source.get_lock():
+                        bends = np.asarray(source[:], dtype=float)
+                    glove_values = {name: bends[idx] for idx, name in enumerate(("thumb", "index", "middle", "ring", "pinky"))}
+                    from teleop.utils.vrtrix_glove import update_active_hand_targets
+                    left_q_target, right_q_target = map(
+                        lambda target: np.asarray(target, dtype=float),
+                        update_active_hand_targets(left_q_target, right_q_target, glove_hand, glove_values),
+                    )
+                    # Keep an inactive hand at its established target.
+                    action_data = np.concatenate((left_q_target, right_q_target))
+                    state_data = np.concatenate((np.array(left_hand_state_array[:]), np.array(right_hand_state_array[:])))
+                    if dual_hand_state_array is not None and dual_hand_action_array is not None and dual_hand_data_lock is not None:
+                        with dual_hand_data_lock:
+                            dual_hand_state_array[:] = state_data
+                            dual_hand_action_array[:] = action_data
+                    self.ctrl_dual_hand(left_q_target, right_q_target)
+                    delay = max(0.0, (1.0 / self.fps) - (time.time() - start_time))
+                    if stop_event is None:
+                        time.sleep(delay)
+                    else:
+                        stop_event.wait(delay)
+                    continue
                 # get dual hand state
                 with left_hand_array.get_lock():
                     left_hand_data  = np.array(left_hand_array[:]).reshape(25, 3).copy()
