@@ -105,6 +105,7 @@ if __name__ == '__main__':
     parser.add_argument('--arm', type=str, choices=['G1_29', 'G1_23', 'H1_2', 'H1', 'H2'], default='G1_29', help='Select arm controller')
     parser.add_argument('--arm-reach-gain', type=float, default=1.0, help='Shoulder-relative wrist reach gain for G1_29')
     parser.add_argument('--ee', type=str, choices=['dex1', 'dex3', 'inspire_ftp', 'inspire_dfx', 'brainco'], help='Select end effector controller')
+    parser.add_argument('--glove-port', type=int, help='VRTRIX glove UDP port (simulation-only; requires controller input and Inspire DFX).')
     # network parameters
     parser.add_argument('--img-server-ip', type=str, default='192.168.123.164', help='IP address of image server, used by teleimager and televuer')
     parser.add_argument('--image-transport', choices=['auto', 'webrtc', 'zmq'], default='auto',
@@ -137,6 +138,13 @@ if __name__ == '__main__':
         parser.error("--sim requires the loopback DDS interface 'lo'")
     if args.sim and args.motion:
         parser.error("--motion cannot be used with --sim; MuJoCo does not provide G1 LocoClient")
+    if args.glove_port is not None:
+        if not 1 <= args.glove_port <= 65535:
+            parser.error("--glove-port must be between 1 and 65535")
+        if not args.sim:
+            parser.error("VRTRIX glove control is simulation-only; pass --sim")
+        if args.input_mode != "controller" or args.ee != "inspire_dfx":
+            parser.error("--glove-port requires --input-mode controller --ee inspire_dfx")
     if args.input_mode == "body-controller" and args.ee:
         parser.error("--input-mode body-controller is arms-only and cannot be combined with --ee")
     hand_tracking_input = args.input_mode in ('hand', 'hybrid')
@@ -149,11 +157,14 @@ if __name__ == '__main__':
     logger_mp.info(f"Locomotion source: {args.locomotion_input.upper()}")
     logger_mp.debug(f"args: {args}")
 
-    arm_ctrl = ipc_server = listen_keyboard_thread = None
+    arm_ctrl = ipc_server = listen_keyboard_thread = glove_socket = None
     img_client = tv_wrapper = sim_state_subscriber = recorder = None
     motion_switcher = ee_ctrl = remote_monitor = loco_wrapper = None
     duet_wireless_publisher = duet_wireless_message = None
     debug_mode_was_entered = False
+    glove_updated_at = Value('d', 0.0, lock=True) if args.glove_port is not None else None
+    glove_hand = Value('i', 0, lock=True) if args.glove_port is not None else None
+    glove_authorized = Value('b', False, lock=True) if args.glove_port is not None else None
 
     try:
         # setup dds communication domains id
@@ -164,6 +175,10 @@ if __name__ == '__main__':
 
         if args.locomotion_input == "unitree" and args.arm.startswith("G1"):
             remote_monitor = UnitreeRemoteMonitor(logger=logger_mp).start()
+
+        if args.glove_port is not None:
+            from teleop.utils.vrtrix_glove import open_glove_socket
+            glove_socket = open_glove_socket(args.glove_port)
 
         if duet_sim:
             duet_wireless_publisher = ChannelPublisher("rt/wirelesscontroller", WirelessController_)
@@ -271,7 +286,7 @@ if __name__ == '__main__':
 
         # end-effector
         xr_motion_data_ready = Value('b', False, lock=True)        # [input] whether XR hand/controller motion data has arrived
-        if args.ee in ("inspire_ftp", "inspire_dfx") and args.input_mode == "controller":
+        if args.ee in ("inspire_ftp", "inspire_dfx") and args.input_mode == "controller" and not (args.ee == "inspire_dfx" and args.glove_port is not None):
             raise ValueError(f"{args.ee} does not support controller input mode.")
         elif args.ee == "dex3" and args.input_mode == "controller":
             from teleop.robot_control.robot_hand_unitree import Dex3_Controller_Button_Controller
@@ -309,12 +324,15 @@ if __name__ == '__main__':
                                                      dual_gripper_state_array, dual_gripper_action_array, simulation_mode=args.sim, xr_motion_data_ready_in=xr_motion_data_ready)
         elif args.ee == "inspire_dfx":
             from teleop.robot_control.robot_hand_inspire import Inspire_Controller_DFX
-            left_hand_pos_array = Array('d', 75, lock = True)      # [input]
-            right_hand_pos_array = Array('d', 75, lock = True)     # [input]
+            hand_input_size = 5 if args.glove_port is not None else 75
+            left_hand_pos_array = Array('d', hand_input_size, lock = True)      # [input]
+            right_hand_pos_array = Array('d', hand_input_size, lock = True)     # [input]
             dual_hand_data_lock = Lock()
             dual_hand_state_array = Array('d', 12, lock = False)   # [output] current left, right hand state(12) data.
             dual_hand_action_array = Array('d', 12, lock = False)  # [output] current left, right hand action(12) data.
-            ee_ctrl = Inspire_Controller_DFX(left_hand_pos_array, right_hand_pos_array, dual_hand_data_lock, dual_hand_state_array, dual_hand_action_array, simulation_mode=args.sim, xr_motion_data_ready_in=xr_motion_data_ready)
+            ee_ctrl = Inspire_Controller_DFX(left_hand_pos_array, right_hand_pos_array, dual_hand_data_lock, dual_hand_state_array, dual_hand_action_array, simulation_mode=args.sim, xr_motion_data_ready_in=xr_motion_data_ready,
+                                             glove_input=args.glove_port is not None, glove_hand_in=glove_hand,
+                                             glove_updated_at_in=glove_updated_at, glove_authorized_in=glove_authorized)
         elif args.ee == "inspire_ftp":
             from teleop.robot_control.robot_hand_inspire import Inspire_Controller_FTP
             left_hand_pos_array = Array('d', 75, lock = True)      # [input]
@@ -389,8 +407,22 @@ if __name__ == '__main__':
             logger_mp.info("🔵  Recording is DISABLED (run with --record to enable).")
         logger_mp.info("🔴  Press [q] to stop and exit the program.")
         logger_mp.info("⚠️  IMPORTANT: Please keep your distance and stay safe.")
+        glove_sample = None
+        glove_received_at = None
         READY = True                  # now ready to (1) enter START state
         while not START and not STOP: # wait for start or stop signal.
+            if glove_socket is not None:
+                from teleop.utils.vrtrix_glove import receive_latest_glove_sample
+                glove_sample, glove_received_at = receive_latest_glove_sample(glove_socket, glove_received_at, glove_sample)
+                if glove_sample is not None:
+                    hand, bends = glove_sample
+                    target_array = left_hand_pos_array if hand == "left" else right_hand_pos_array
+                    with target_array.get_lock():
+                        target_array[:] = [bends[name] for name in ("thumb", "index", "middle", "ring", "pinky")]
+                    with glove_updated_at.get_lock():
+                        glove_updated_at.value = glove_received_at
+                    with glove_hand.get_lock():
+                        glove_hand.value = 1 if hand == "left" else 2
             time.sleep(0.033)
             if camera_config['head_camera']['enable_zmq'] and xr_need_local_img:
                 head_img = img_client.get_head_frame()
@@ -437,6 +469,20 @@ if __name__ == '__main__':
 
             # get xr's tele data
             tele_data = tv_wrapper.get_tele_data()
+            if glove_socket is not None:
+                from teleop.utils.vrtrix_glove import receive_latest_glove_sample
+                glove_sample, glove_received_at = receive_latest_glove_sample(glove_socket, glove_received_at, glove_sample)
+                if glove_sample is not None:
+                    hand, bends = glove_sample
+                    target_array = left_hand_pos_array if hand == "left" else right_hand_pos_array
+                    with target_array.get_lock():
+                        target_array[:] = [bends[name] for name in ("thumb", "index", "middle", "ring", "pinky")]
+                    with glove_updated_at.get_lock():
+                        glove_updated_at.value = glove_received_at
+                    with glove_hand.get_lock():
+                        glove_hand.value = 1 if hand == "left" else 2
+                with glove_authorized.get_lock():
+                    glove_authorized.value = bool(START)
             if args.ee in ("dex3", "inspire_ftp", "inspire_dfx", "brainco") and hand_tracking_input:
                 with left_hand_pos_array.get_lock():
                     left_hand_pos_array[:] = tele_data.left_hand_pos.flatten()
@@ -736,6 +782,12 @@ if __name__ == '__main__':
                 logger_mp.error("Failed to stop end-effector controller.")
         except Exception as e:
             logger_mp.error(f"Failed to stop end-effector controller: {e}")
+
+        if glove_socket is not None:
+            try:
+                glove_socket.close()
+            except Exception as e:
+                logger_mp.error(f"Failed to close VRTRIX glove socket: {e}")
 
         try:
             _restore_g1_mode(
