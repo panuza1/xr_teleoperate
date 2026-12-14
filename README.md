@@ -315,3 +315,53 @@ help text therefore stay aligned with the launcher. Every field remains
 editable after applying a preset; modified values have field-level reset and
 validation controls, and uncommon future flags can be appended through Extra
 CLI Arguments.
+# H1 / H1-2 fixed-base teleoperation simulation
+
+The H1 and H1-2 MuJoCo + Inspire RH56 simulator is maintained in the companion
+`panuza1/unitree_mujoco` repository on `feat/h1-teleop`. From a checkout of both
+repositories, install CycloneDDS, Unitree SDK2 Python, and MuJoCo (the two
+SDK repositories below are additional upstream dependencies):
+
+```bash
+cd ..
+git clone --depth 1 --branch releases/0.10.x https://github.com/eclipse-cyclonedds/cyclonedds.git
+git clone https://github.com/unitreerobotics/unitree_sdk2_python.git
+cd cyclonedds
+mkdir -p build install
+cd build
+cmake .. -DCMAKE_INSTALL_PREFIX=../install
+cmake --build . --target install -j"$(nproc)"
+cd ../../unitree_sdk2_python
+export CYCLONEDDS_HOME="$(realpath ../cyclonedds/install)"
+python3 -m pip install -e .
+python3 -m pip install mujoco
+cd ../unitree_mujoco
+python3 simulate_python/h1_inspire_sim.py --robot H1 --interface lo --domain 1
+```
+
+For H1-2, run this simulator command instead:
+
+```bash
+cd ../unitree_mujoco
+python3 simulate_python/h1_inspire_sim.py --robot H1_2 --interface lo --domain 1
+```
+
+In another terminal, launch teleoperation from `xr_teleoperate/teleop` with
+the corresponding model:
+
+```bash
+cd ../xr_teleoperate/teleop
+python3 teleop_hand_and_arm.py --arm H1 --input-mode controller --display-mode pass-through --ee inspire_dfx --glove-port 5005 --locomotion-input none --sim --network-interface lo
+```
+
+For H1-2:
+
+```bash
+cd ../xr_teleoperate/teleop
+python3 teleop_hand_and_arm.py --arm H1_2 --input-mode controller --display-mode pass-through --ee inspire_dfx --glove-port 5005 --locomotion-input none --sim --network-interface lo
+```
+
+Run one fixed-base simulator step sequence without a viewer using
+`python3 simulate_python/h1_inspire_sim.py --robot H1 --headless --steps 100`
+(replace `H1` with `H1_2`). VRTRIX UDP hand input remains simulation-only;
+these commands do not validate physical Quest or glove hardware.

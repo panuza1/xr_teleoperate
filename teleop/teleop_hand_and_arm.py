@@ -786,9 +786,9 @@ if __name__ == '__main__':
         except Exception as e:
             logger_mp.error(f"Failed to stop end-effector controller: {e}")
 
-        if glove_socket is not None:
+        if locals().get("glove_socket") is not None:
             try:
-                glove_socket.close()
+                locals()["glove_socket"].close()
             except Exception as e:
                 logger_mp.error(f"Failed to close VRTRIX glove socket: {e}")
 
