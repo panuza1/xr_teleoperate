@@ -796,18 +796,31 @@ class H1_2_ArmController(_ArmControllerLifecycle):
         self.subscribe_thread.daemon = True
         self.subscribe_thread.start()
 
-        while not self.lowstate_buffer.GetData():
-            time.sleep(0.1)
-            logger_mp.warning("[H1_2_ArmController] Waiting to subscribe dds...")
+        state_deadline = time.monotonic() + 10.0
+        while True:
+            lowstate, updated_at = self.lowstate_buffer.GetDataWithTimestamp()
+            if lowstate is not None and 0.0 <= time.monotonic() - updated_at < 0.5:
+                break
+            if time.monotonic() >= state_deadline:
+                self.stop()
+                raise RuntimeError("H1_2_ArmController requires fresh lowstate before publishing.")
+            time.sleep(0.05)
         logger_mp.info("[H1_2_ArmController] Subscribe dds ok.")
 
         # initialize hg's lowcmd msg
         self.crc = CRC()
         self.msg = unitree_hg_msg_dds__LowCmd_()
         self.msg.mode_pr = 0
-        self.msg.mode_machine = self.get_mode_machine()
+        self.msg.mode_machine = getattr(lowstate, "mode_machine", None)
+        if self.msg.mode_machine is None:
+            self.stop()
+            raise RuntimeError("H1_2 lowstate is missing mode_machine.")
 
-        self.all_motor_q = self.get_current_motor_q()
+        self.all_motor_q = np.array([motor.q for motor in lowstate.motor_state[:35]])
+        self.q_target = np.array([self.all_motor_q[id] for id in H1_2_JointArmIndex])
+        if self.all_motor_q.shape != (35,) or not np.isfinite(self.all_motor_q).all():
+            self.stop()
+            raise RuntimeError("H1_2_ArmController received invalid motor positions.")
         logger_mp.info(f"Current all body motor state q:\n{self.all_motor_q} \n")
         logger_mp.info(f"Current two arms motor state q:\n{self.get_current_dual_arm_q()}\n")
         logger_mp.info("Lock all joints except two arms...")
@@ -845,6 +858,7 @@ class H1_2_ArmController(_ArmControllerLifecycle):
             msg = self.lowstate_subscriber.Read()
             if msg is not None:
                 lowstate = H1_2_LowState()
+                lowstate.mode_machine = msg.mode_machine
                 for id in range(H1_2_Num_Motors):
                     lowstate.motor_state[id].q  = msg.motor_state[id].q
                     lowstate.motor_state[id].dq = msg.motor_state[id].dq
@@ -1072,9 +1086,15 @@ class H1_ArmController(_ArmControllerLifecycle):
         self.subscribe_thread.daemon = True
         self.subscribe_thread.start()
 
-        while not self.lowstate_buffer.GetData():
-            time.sleep(0.1)
-            logger_mp.warning("[H1_ArmController] Waiting to subscribe dds...")
+        state_deadline = time.monotonic() + 10.0
+        while True:
+            lowstate, updated_at = self.lowstate_buffer.GetDataWithTimestamp()
+            if lowstate is not None and 0.0 <= time.monotonic() - updated_at < 0.5:
+                break
+            if time.monotonic() >= state_deadline:
+                self.stop()
+                raise RuntimeError("H1_ArmController requires fresh lowstate before publishing.")
+            time.sleep(0.05)
         logger_mp.info("[H1_ArmController] Subscribe dds ok.")
 
         # initialize h1's lowcmd msg
@@ -1085,7 +1105,11 @@ class H1_ArmController(_ArmControllerLifecycle):
         self.msg.level_flag = 0xFF
         self.msg.gpio = 0
 
-        self.all_motor_q = self.get_current_motor_q()
+        self.all_motor_q = np.array([motor.q for motor in lowstate.motor_state[:20]])
+        self.q_target = np.array([self.all_motor_q[id] for id in H1_JointArmIndex])
+        if self.all_motor_q.shape != (20,) or not np.isfinite(self.all_motor_q).all():
+            self.stop()
+            raise RuntimeError("H1_ArmController received invalid motor positions.")
         logger_mp.info(f"Current all body motor state q:\n{self.all_motor_q} \n")
         logger_mp.info(f"Current two arms motor state q:\n{self.get_current_dual_arm_q()}\n")
         logger_mp.info("Lock all joints except two arms...")

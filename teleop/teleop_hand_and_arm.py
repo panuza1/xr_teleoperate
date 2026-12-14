@@ -138,6 +138,8 @@ if __name__ == '__main__':
         parser.error("--sim requires the loopback DDS interface 'lo'")
     if args.sim and args.motion:
         parser.error("--motion cannot be used with --sim; MuJoCo does not provide G1 LocoClient")
+    if args.arm == "H1" and args.motion:
+        parser.error("H1 uses low-level arm control and does not support --motion")
     if args.glove_port is not None:
         if not 1 <= args.glove_port <= 65535:
             parser.error("--glove-port must be between 1 and 65535")
@@ -597,7 +599,7 @@ if __name__ == '__main__':
                         right_hand_action = [dual_gripper_action_array[1]]
                         current_body_state = arm_ctrl.get_current_motor_q().tolist()
                         current_body_action = list(controller_velocity(tele_data))
-                elif args.ee in ("inspire_dfx", "inspire_ftp", "brainco") and hand_tracking_input:
+                elif (args.ee in ("inspire_dfx", "inspire_ftp", "brainco") and hand_tracking_input) or (args.ee == "inspire_dfx" and args.glove_port is not None):
                     with dual_hand_data_lock:
                         left_ee_state = dual_hand_state_array[:6]
                         right_ee_state = dual_hand_state_array[-6:]
@@ -622,10 +624,11 @@ if __name__ == '__main__':
                     current_body_action = []
 
                 # arm state and action
-                left_arm_state  = current_lr_arm_q[:7]
-                right_arm_state = current_lr_arm_q[-7:]
-                left_arm_action = sol_q[:7]
-                right_arm_action = sol_q[-7:]
+                arm_dof = len(current_lr_arm_q) // 2
+                left_arm_state  = current_lr_arm_q[:arm_dof]
+                right_arm_state = current_lr_arm_q[arm_dof:]
+                left_arm_action = sol_q[:arm_dof]
+                right_arm_action = sol_q[arm_dof:]
                 if RECORD_RUNNING:
                     colors = {}
                     depths = {}
