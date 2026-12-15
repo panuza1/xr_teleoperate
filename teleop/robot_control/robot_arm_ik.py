@@ -607,8 +607,12 @@ class G1_23_ArmIK:
 
 
 class H1_2_ArmIK:
-    def __init__(self, Unit_Test = False, Visualization = False):
+    def __init__(self, Unit_Test = False, Visualization = False, reach_gain = 1.0):
         np.set_printoptions(precision=5, suppress=True, linewidth=200)
+
+        if not np.isfinite(reach_gain) or reach_gain <= 0:
+            raise ValueError("[H1_2_ArmIK] reach_gain must be finite and greater than zero.")
+        self.reach_gain = float(reach_gain)
 
         self.Unit_Test = Unit_Test
         self.Visualization = Visualization
@@ -696,6 +700,13 @@ class H1_2_ArmIK:
             if not os.path.exists(self.cache_path):
                 self.save_cache()
                 logger_mp.info(f">>> Cache saved to {self.cache_path}")
+
+        self.left_shoulder_origin = self.reduced_robot.model.jointPlacements[
+            self.reduced_robot.model.getJointId("left_shoulder_pitch_joint")
+        ].translation.copy()
+        self.right_shoulder_origin = self.reduced_robot.model.jointPlacements[
+            self.reduced_robot.model.getJointId("right_shoulder_pitch_joint")
+        ].translation.copy()
 
         # for i in range(self.reduced_robot.model.nframes):
         #     frame = self.reduced_robot.model.frames[i]
@@ -843,11 +854,20 @@ class H1_2_ArmIK:
 
     # If the robot arm is not the same size as your arm :)
     def scale_arms(self, human_left_pose, human_right_pose, human_arm_length=0.60, robot_arm_length=0.75):
+        # Keep H1-2's established 0.75/0.60 base mapping, then apply the
+        # optional gain relative to each shoulder. Orientation is untouched.
         scale_factor = robot_arm_length / human_arm_length
         robot_left_pose = human_left_pose.copy()
         robot_right_pose = human_right_pose.copy()
         robot_left_pose[:3, 3] *= scale_factor
         robot_right_pose[:3, 3] *= scale_factor
+        if self.reach_gain != 1.0:
+            robot_left_pose[:3, 3] = self.left_shoulder_origin + self.reach_gain * (
+                robot_left_pose[:3, 3] - self.left_shoulder_origin
+            )
+            robot_right_pose[:3, 3] = self.right_shoulder_origin + self.reach_gain * (
+                robot_right_pose[:3, 3] - self.right_shoulder_origin
+            )
         return robot_left_pose, robot_right_pose
 
     def solve_ik(self, left_wrist, right_wrist, current_lr_arm_motor_q = None, current_lr_arm_motor_dq = None):
@@ -910,8 +930,12 @@ class H1_2_ArmIK:
             return current_lr_arm_motor_q, np.zeros(self.reduced_robot.model.nv)
 
 class H1_ArmIK:
-    def __init__(self, Unit_Test = False, Visualization = False):
+    def __init__(self, Unit_Test = False, Visualization = False, reach_gain = 1.0):
         np.set_printoptions(precision=5, suppress=True, linewidth=200)
+
+        if not np.isfinite(reach_gain) or reach_gain <= 0:
+            raise ValueError("[H1_ArmIK] reach_gain must be finite and greater than zero.")
+        self.reach_gain = float(reach_gain)
 
         self.Unit_Test = Unit_Test
         self.Visualization = Visualization
@@ -1003,6 +1027,13 @@ class H1_ArmIK:
             if not os.path.exists(self.cache_path):
                 self.save_cache()
                 logger_mp.info(f">>> Cache saved to {self.cache_path}")
+
+        self.left_shoulder_origin = self.reduced_robot.model.jointPlacements[
+            self.reduced_robot.model.getJointId("left_shoulder_pitch_joint")
+        ].translation.copy()
+        self.right_shoulder_origin = self.reduced_robot.model.jointPlacements[
+            self.reduced_robot.model.getJointId("right_shoulder_pitch_joint")
+        ].translation.copy()
 
         # for i in range(self.reduced_robot.model.nframes):
         #     frame = self.reduced_robot.model.frames[i]
@@ -1150,11 +1181,21 @@ class H1_ArmIK:
 
     # If the robot arm is not the same size as your arm :)
     def scale_arms(self, human_left_pose, human_right_pose, human_arm_length=0.60, robot_arm_length=0.75):
+        # Preserve the established H1 base mapping at gain 1.0. The new gain
+        # adds shoulder-relative reach without scaling orientation or world
+        # position a second time.
         scale_factor = robot_arm_length / human_arm_length
         robot_left_pose = human_left_pose.copy()
         robot_right_pose = human_right_pose.copy()
         robot_left_pose[:3, 3] *= scale_factor
         robot_right_pose[:3, 3] *= scale_factor
+        if self.reach_gain != 1.0:
+            robot_left_pose[:3, 3] = self.left_shoulder_origin + self.reach_gain * (
+                robot_left_pose[:3, 3] - self.left_shoulder_origin
+            )
+            robot_right_pose[:3, 3] = self.right_shoulder_origin + self.reach_gain * (
+                robot_right_pose[:3, 3] - self.right_shoulder_origin
+            )
         return robot_left_pose, robot_right_pose
 
     def solve_ik(self, left_wrist, right_wrist, current_lr_arm_motor_q = None, current_lr_arm_motor_dq = None):

@@ -1,5 +1,7 @@
 import json
 import ast
+import socket
+import time
 import unittest
 from pathlib import Path
 
@@ -9,6 +11,11 @@ from teleop.utils.vrtrix_glove import (
     parse_glove_packet,
     update_active_hand_targets,
     vrtrix_bends_to_inspire_dfx,
+    open_glove_socket,
+    receive_latest_glove_sample,
+    receive_latest_glove_samples,
+    controlled_glove_bends,
+    update_inspire_hand_target,
 )
 
 
@@ -35,6 +42,63 @@ class VrtrixGloveTest(unittest.TestCase):
                        self.packet(pinky=float("nan")), self.packet(timestamp=True)):
             self.assertIsNone(parse_glove_packet(packet))
 
+    def test_right_ring_can_be_omitted_without_rejecting_the_frame(self):
+        right = {"hand": "right", "timestamp": 2.0, "disabled_fingers": ["ring"],
+                 "thumb": 0.1, "index": 0.2, "middle": 0.3, "pinky": 0.4}
+        self.assertEqual(parse_glove_packet(json.dumps(right).encode()),
+                         ("right", {name: right[name] for name in ("thumb", "index", "middle", "pinky")}))
+        self.assertIsNone(parse_glove_packet(json.dumps({k: v for k, v in right.items()
+                                                         if k != "disabled_fingers"}).encode()))
+
+    def test_nine_functional_fingers_map_simultaneously_and_right_ring_stays_open(self):
+        left_bends = {name: 0.1 * (index + 1) for index, name in enumerate(
+            ("thumb", "index", "middle", "ring", "pinky"))}
+        right_bends = {name: 0.15 * (index + 1) for index, name in enumerate(
+            ("thumb", "index", "middle", "pinky"))}
+        left = update_inspire_hand_target([1.0] * 6, left_bends)
+        right = update_inspire_hand_target([0.0] * 5 + [1.0], right_bends, {"ring"})
+        self.assertEqual(left, [0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
+        self.assertEqual(right, [0.4, 1.0, 0.55, 0.7, 0.85, 1.0])
+        # Ring remains open even if a legacy sender still includes a sensor value.
+        right_with_faulty_ring = dict(right_bends, ring=1.0)
+        self.assertEqual(update_inspire_hand_target([0.0] * 6, right_with_faulty_ring, {"ring"})[1], 1.0)
+
+    def test_disable_right_ring_removes_measurement_before_control_storage(self):
+        full = {name: 0.5 for name in ("thumb", "index", "middle", "ring", "pinky")}
+        self.assertEqual(set(controlled_glove_bends("right", full, True)),
+                         {"thumb", "index", "middle", "pinky"})
+        self.assertEqual(controlled_glove_bends("left", full, True), full)
+        self.assertEqual(controlled_glove_bends("right", full), full)
+
+    def test_udp_receiver_keeps_independent_hand_samples_and_freshness(self):
+        receiver = open_glove_socket(0)
+        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            left = self.packet()
+            right = json.dumps({"hand": "right", "timestamp": 2.0, "disabled_fingers": ["ring"],
+                                "thumb": 0.1, "index": 0.2, "middle": 0.3, "pinky": 0.4}).encode()
+            sender.sendto(left, receiver.getsockname())
+            sender.sendto(right, receiver.getsockname())
+            deadline = time.monotonic() + 1.0
+            samples = clocks = {}
+            while len(samples) < 2 and time.monotonic() < deadline:
+                samples, clocks = receive_latest_glove_samples(receiver, samples, clocks)
+                time.sleep(0.005)
+            self.assertEqual(set(samples), {"left", "right"})
+            self.assertTrue(glove_sample_fresh(clocks["left"]))
+            self.assertTrue(glove_sample_fresh(clocks["right"]))
+            old_left_clock = clocks["left"]
+            sender.sendto(right, receiver.getsockname())
+            time.sleep(0.005)
+            samples, clocks = receive_latest_glove_samples(receiver, samples, clocks)
+            self.assertEqual(clocks["left"], old_left_clock)
+            self.assertGreater(clocks["right"], old_left_clock)
+            self.assertEqual(samples["left"]["ring"], 0.75)
+            self.assertNotIn("ring", samples["right"])
+        finally:
+            sender.close()
+            receiver.close()
+
     def test_stale_boundary_is_half_second(self):
         self.assertTrue(glove_sample_fresh(10.0, now=10.499))
         self.assertFalse(glove_sample_fresh(10.0, now=10.5))
@@ -59,6 +123,27 @@ class VrtrixGloveTest(unittest.TestCase):
         left, right = update_active_hand_targets([0.2] * 6, [0.8] * 6, 1, bends)
         self.assertEqual(right, [0.8] * 6)
         self.assertEqual(left, [0.8] * 5 + [1.0])
+
+    def test_udp_receiver_drives_only_the_selected_inspire_hand(self):
+        receiver = open_glove_socket(0)
+        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sender.sendto(self.packet().replace(b'"left"', b'"right"'), receiver.getsockname())
+            deadline = time.monotonic() + 1.0
+            sample = updated_at = None
+            while sample is None and time.monotonic() < deadline:
+                sample, updated_at = receive_latest_glove_sample(receiver, updated_at, sample)
+                time.sleep(0.005)
+            self.assertIsNotNone(sample)
+            hand, bends = sample
+            self.assertEqual(hand, "right")
+            self.assertTrue(glove_sample_fresh(updated_at))
+            left, right = update_active_hand_targets([0.1] * 6, [0.9] * 6, 2, bends)
+            self.assertEqual(left, [0.1] * 6)
+            self.assertEqual(right, vrtrix_bends_to_inspire_dfx(bends))
+        finally:
+            sender.close()
+            receiver.close()
 
 
 if __name__ == "__main__":

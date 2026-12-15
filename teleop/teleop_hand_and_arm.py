@@ -1,5 +1,6 @@
 import time
 import argparse
+import numpy as np
 from multiprocessing import Value, Array, Lock
 import threading
 import logging_mp
@@ -118,9 +119,12 @@ if __name__ == '__main__':
     parser.add_argument('--input-mode', type=str, choices=['hand', 'controller', 'hybrid', 'body-controller'], default='hand', help='Select XR device input tracking source')
     parser.add_argument('--display-mode', type=str, choices=['immersive', 'ego', 'pass-through'], default='immersive', help='Select XR device display mode')
     parser.add_argument('--arm', type=str, choices=['G1_29', 'G1_23', 'H1_2', 'H1', 'H2'], default='G1_29', help='Select arm controller')
-    parser.add_argument('--arm-reach-gain', type=float, default=1.0, help='Shoulder-relative wrist reach gain for G1_29')
+    parser.add_argument('--arm-reach-gain', type=float, default=1.0,
+                        help='Shoulder-relative wrist reach gain for G1_29, H1 and H1_2 (default 1.0 preserves each solver mapping)')
     parser.add_argument('--ee', type=str, choices=['dex1', 'dex3', 'inspire_ftp', 'inspire_dfx', 'brainco'], help='Select end effector controller')
     parser.add_argument('--glove-port', type=int, help='VRTRIX UDP port; requires controller input and Inspire DFX.')
+    parser.add_argument('--disable-right-ring', action='store_true',
+                        help='Ignore right ring measurements and command that finger fully open (use with the sender option).')
     parser.add_argument('--enable-real-glove', action='store_true', help='Explicitly enable live VRTRIX-to-Inspire hand commands.')
     parser.add_argument('--hands-only', action='store_true', help='Disable arm IK and arm command publication; requires VRTRIX Inspire DFX.')
     # network parameters
@@ -197,8 +201,8 @@ if __name__ == '__main__':
     motion_switcher = ee_ctrl = remote_monitor = loco_wrapper = None
     duet_wireless_publisher = duet_wireless_message = None
     debug_mode_was_entered = False
-    glove_updated_at = Value('d', 0.0, lock=True) if args.glove_port is not None else None
-    glove_hand = Value('i', 0, lock=True) if args.glove_port is not None else None
+    glove_updated_at = Array('d', 2, lock=True) if args.glove_port is not None else None
+    glove_finger_valid = Array('b', 10, lock=True) if args.glove_port is not None else None
     glove_authorized = Value('b', False, lock=True) if args.glove_port is not None else None
 
     try:
@@ -312,10 +316,10 @@ if __name__ == '__main__':
                 lowcmd_topic="rt/arm_targets" if duet_sim else None,
             )
         elif args.arm == "H1_2":
-            arm_ik = H1_2_ArmIK()
+            arm_ik = H1_2_ArmIK(reach_gain=args.arm_reach_gain)
             arm_ctrl = H1_2_ArmController(motion_mode=args.motion, simulation_mode=args.sim)
         elif args.arm == "H1":
-            arm_ik = H1_ArmIK()
+            arm_ik = H1_ArmIK(reach_gain=args.arm_reach_gain)
             arm_ctrl = H1_ArmController(simulation_mode=args.sim)
         elif args.arm == "H2":
             arm_ik = H2_ArmIK()
@@ -368,8 +372,11 @@ if __name__ == '__main__':
             dual_hand_state_array = Array('d', 12, lock = False)   # [output] current left, right hand state(12) data.
             dual_hand_action_array = Array('d', 12, lock = False)  # [output] current left, right hand action(12) data.
             ee_ctrl = Inspire_Controller_DFX(left_hand_pos_array, right_hand_pos_array, dual_hand_data_lock, dual_hand_state_array, dual_hand_action_array, simulation_mode=args.sim, xr_motion_data_ready_in=xr_motion_data_ready,
-                                             glove_input=args.glove_port is not None, glove_hand_in=glove_hand,
-                                             glove_updated_at_in=glove_updated_at, glove_authorized_in=glove_authorized)
+                                             glove_input=args.glove_port is not None,
+                                             glove_updated_at_in=glove_updated_at,
+                                             glove_finger_valid_in=glove_finger_valid,
+                                             glove_authorized_in=glove_authorized,
+                                             disable_right_ring=args.disable_right_ring)
         elif args.ee == "inspire_ftp":
             from teleop.robot_control.robot_hand_inspire import Inspire_Controller_FTP
             left_hand_pos_array = Array('d', 75, lock = True)      # [input]
@@ -444,22 +451,32 @@ if __name__ == '__main__':
             logger_mp.info("🔵  Recording is DISABLED (run with --record to enable).")
         logger_mp.info("🔴  Press [q] to stop and exit the program.")
         logger_mp.info("⚠️  IMPORTANT: Please keep your distance and stay safe.")
-        glove_sample = None
-        glove_received_at = None
+        glove_samples = {}
+        glove_received_at = {}
         READY = True                  # now ready to (1) enter START state
         while not START and not STOP: # wait for start or stop signal.
             if glove_socket is not None:
-                from teleop.utils.vrtrix_glove import receive_latest_glove_sample
-                glove_sample, glove_received_at = receive_latest_glove_sample(glove_socket, glove_received_at, glove_sample)
-                if glove_sample is not None:
-                    hand, bends = glove_sample
-                    target_array = left_hand_pos_array if hand == "left" else right_hand_pos_array
+                from teleop.utils.vrtrix_glove import (
+                    controlled_glove_bends, receive_latest_glove_samples,
+                )
+                glove_samples, glove_received_at = receive_latest_glove_samples(
+                    glove_socket, glove_samples, glove_received_at
+                )
+                for hand_index, hand in enumerate(("left", "right")):
+                    bends = glove_samples.get(hand)
+                    if bends is None:
+                        continue
+                    bends = controlled_glove_bends(hand, bends, args.disable_right_ring)
+                    target_array = left_hand_pos_array if hand_index == 0 else right_hand_pos_array
                     with target_array.get_lock():
-                        target_array[:] = [bends[name] for name in ("thumb", "index", "middle", "ring", "pinky")]
+                        for finger_index, name in enumerate(("thumb", "index", "middle", "ring", "pinky")):
+                            if name in bends:
+                                target_array[finger_index] = bends[name]
+                    with glove_finger_valid.get_lock():
+                        for finger_index, name in enumerate(("thumb", "index", "middle", "ring", "pinky")):
+                            glove_finger_valid[hand_index * 5 + finger_index] = name in bends
                     with glove_updated_at.get_lock():
-                        glove_updated_at.value = glove_received_at
-                    with glove_hand.get_lock():
-                        glove_hand.value = 1 if hand == "left" else 2
+                        glove_updated_at[hand_index] = glove_received_at[hand]
             time.sleep(0.033)
             if camera_config['head_camera']['enable_zmq'] and xr_need_local_img:
                 head_img = img_client.get_head_frame()
@@ -508,17 +525,27 @@ if __name__ == '__main__':
             # get xr's tele data
             tele_data = tv_wrapper.get_tele_data()
             if glove_socket is not None:
-                from teleop.utils.vrtrix_glove import receive_latest_glove_sample
-                glove_sample, glove_received_at = receive_latest_glove_sample(glove_socket, glove_received_at, glove_sample)
-                if glove_sample is not None:
-                    hand, bends = glove_sample
-                    target_array = left_hand_pos_array if hand == "left" else right_hand_pos_array
+                from teleop.utils.vrtrix_glove import (
+                    controlled_glove_bends, receive_latest_glove_samples,
+                )
+                glove_samples, glove_received_at = receive_latest_glove_samples(
+                    glove_socket, glove_samples, glove_received_at
+                )
+                for hand_index, hand in enumerate(("left", "right")):
+                    bends = glove_samples.get(hand)
+                    if bends is None:
+                        continue
+                    bends = controlled_glove_bends(hand, bends, args.disable_right_ring)
+                    target_array = left_hand_pos_array if hand_index == 0 else right_hand_pos_array
                     with target_array.get_lock():
-                        target_array[:] = [bends[name] for name in ("thumb", "index", "middle", "ring", "pinky")]
+                        for finger_index, name in enumerate(("thumb", "index", "middle", "ring", "pinky")):
+                            if name in bends:
+                                target_array[finger_index] = bends[name]
+                    with glove_finger_valid.get_lock():
+                        for finger_index, name in enumerate(("thumb", "index", "middle", "ring", "pinky")):
+                            glove_finger_valid[hand_index * 5 + finger_index] = name in bends
                     with glove_updated_at.get_lock():
-                        glove_updated_at.value = glove_received_at
-                    with glove_hand.get_lock():
-                        glove_hand.value = 1 if hand == "left" else 2
+                        glove_updated_at[hand_index] = glove_received_at[hand]
                 with glove_authorized.get_lock():
                     glove_authorized.value = bool(START)
             hand_tracking_valid = True

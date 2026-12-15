@@ -351,20 +351,66 @@ the corresponding model:
 
 ```bash
 cd ../xr_teleoperate/teleop
-python3 teleop_hand_and_arm.py --arm H1 --input-mode controller --display-mode pass-through --ee inspire_dfx --glove-port 5005 --locomotion-input none --sim --network-interface lo
+PYTHONNOUSERSITE=1 python3 teleop_hand_and_arm.py --arm H1 --arm-reach-gain 1.2 --input-mode controller --display-mode pass-through --ee inspire_dfx --glove-port 5005 --locomotion-input none --sim --network-interface lo
 ```
 
 For H1-2:
 
 ```bash
 cd ../xr_teleoperate/teleop
-python3 teleop_hand_and_arm.py --arm H1_2 --input-mode controller --display-mode pass-through --ee inspire_dfx --glove-port 5005 --locomotion-input none --sim --network-interface lo
+PYTHONNOUSERSITE=1 python3 teleop_hand_and_arm.py --arm H1_2 --arm-reach-gain 1.2 --input-mode controller --display-mode pass-through --ee inspire_dfx --glove-port 5005 --locomotion-input none --sim --network-interface lo
 ```
+
+Add `--disable-right-ring` to either teleoperation command for a faulty
+right ring sensor. It ignores that value and commands the simulated finger
+fully open; default five-finger tracking remains unchanged. Both glove packets
+are received independently on port 5005. A partial right packet may omit
+`ring` only when it includes `"disabled_fingers":["ring"]`. The Windows
+VRTRIX sender checkout and proprietary SDK are not available in this workspace,
+so `--hand both` and one-receiver dual acquisition are not verified.
+
+The simulator and loopback DDS commands below were run headlessly. Numerical
+H1/H1-2 IK/FK checks and teleop regressions pass in the `tv` Conda environment
+with `PYTHONNOUSERSITE=1`. Physical Quest/glove acquisition is not available
+in this workspace.
 
 Run one fixed-base simulator step sequence without a viewer using
 `python3 simulate_python/h1_inspire_sim.py --robot H1 --headless --steps 100`
 (replace `H1` with `H1_2`). Simulation commands do not validate physical Quest
 or glove hardware.
+
+In this integrated mode, Quest controller 6DoF poses feed the selected H1/H1-2
+arm IK and publish `rt/lowcmd`; they do not set hand targets. VRTRIX UDP input
+on port 5005 independently updates the left and right Inspire hand targets and
+publishes `rt/inspire/cmd`; it does not enter arm IK. A stale hand retains its
+last target while a fresh hand continues. Locomotion is disabled. Both
+processes use DDS domain 1 on loopback, and the simulator remains fixed-base.
+The hand worker waits for a fresh `rt/inspire/state` sample before it starts
+publishing and stops if feedback becomes stale or any motor reports `lost`.
+
+Run the headless model and loopback DDS regressions from `unitree_mujoco`:
+
+```bash
+PYTHONPATH=../unitree_sdk2_python python3 -m unittest \
+  simulate_python.test.test_h1_inspire_models \
+  simulate_python.test.test_h1_inspire_dds -v
+```
+
+The DDS test starts both fixed-base models in turn, checks sustained
+`rt/lowstate` and `rt/inspire/state` samples and zero Inspire lost counters,
+drives an arm slot and hand slots, then keeps the production H1/H1-2 arm
+controller alive through its freshness watchdog. Run the teleop unit checks
+from `xr_teleoperate`:
+
+```bash
+PYTHONNOUSERSITE=1 python3 -m unittest \
+  teleop.test_h1_readiness \
+  teleop.robot_control.test_h1_arm_reach_gain \
+  teleop.robot_control.test_inspire_sim_worker \
+  teleop.utils.test_vrtrix_glove \
+  teleop.utils.test_xr_tracking_fallback \
+  teleop.televuer.tests.test_hybrid_input -v
+```
 
 ## Real H1 / H1-2 hardware preparation
 

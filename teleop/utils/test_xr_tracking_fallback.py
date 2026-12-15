@@ -18,6 +18,15 @@ class DummyArmIK:
         return np.ones_like(current_lr_arm_q), np.zeros_like(current_lr_arm_q)
 
 
+class PoseRecordingIK:
+    def __init__(self):
+        self.poses = None
+
+    def solve_ik(self, left_wrist_pose, right_wrist_pose, current_lr_arm_q, current_lr_arm_dq):
+        self.poses = (left_wrist_pose.copy(), right_wrist_pose.copy())
+        return np.full_like(current_lr_arm_q, 0.1), np.zeros_like(current_lr_arm_q)
+
+
 class XRTrackingFallbackTests(unittest.TestCase):
     def test_nan_pose_is_invalid(self):
         left = _valid_pose()
@@ -39,6 +48,29 @@ class XRTrackingFallbackTests(unittest.TestCase):
         self.assertTrue(
             xr_tracking_ok(_valid_pose(), _valid_pose(), arm_pose_updated_at=9.8, now=now, tracking_timeout=0.5)
         )
+
+    def test_fresh_controller_6dof_poses_are_forwarded_to_ik(self):
+        left = np.eye(4, dtype=np.float64)
+        right = np.eye(4, dtype=np.float64)
+        left[:3, 3] = [0.2, 0.3, 0.4]
+        right[:3, 3] = [-0.2, -0.3, 0.5]
+        left[:3, :3] = [[0, -1, 0], [1, 0, 0], [0, 0, 1]]
+        ik = PoseRecordingIK()
+        q, tau, _ = resolve_arm_ik_target(
+            tracking_ok=True,
+            left_wrist_pose=left,
+            right_wrist_pose=right,
+            current_lr_arm_q=np.zeros(8),
+            current_lr_arm_dq=np.zeros(8),
+            arm_ik=ik,
+            last_sol_q=np.zeros(8),
+            tracking_fallback="hold",
+            frequency=50,
+        )
+        np.testing.assert_array_equal(ik.poses[0], left)
+        np.testing.assert_array_equal(ik.poses[1], right)
+        np.testing.assert_allclose(q, 0.1)
+        np.testing.assert_allclose(tau, 0.0)
 
     def test_hold_fallback_keeps_last_solution(self):
         last_sol_q = np.array([0.2, -0.1, 0.3], dtype=np.float64)

@@ -16,9 +16,19 @@ def parse_glove_packet(packet):
         sample = json.loads(packet)
         hand = sample["hand"]
         timestamp = sample["timestamp"]
-        bends = {name: sample[name] for name in FINGER_NAMES}
+        disabled = sample.get("disabled_fingers", [])
         if hand not in ("left", "right"):
             return None
+        if (not isinstance(disabled, list)
+                or any(name not in FINGER_NAMES for name in disabled)
+                or len(disabled) != len(set(disabled))
+                or (hand != "right" and disabled)):
+            return None
+        disabled = set(disabled)
+        present = {name for name in FINGER_NAMES if name in sample}
+        if present != set(FINGER_NAMES) - disabled:
+            return None
+        bends = {name: sample[name] for name in present}
         if (not isinstance(timestamp, (int, float)) or isinstance(timestamp, bool)
                 or not math.isfinite(timestamp)):
             return None
@@ -45,6 +55,24 @@ def receive_latest_glove_sample(sock, updated_at=None, sample=None, now=None):
     return sample, updated_at
 
 
+def receive_latest_glove_samples(sock, samples=None, updated_at=None):
+    """Drain UDP and update independent latest samples and clocks per hand."""
+    samples = {} if samples is None else dict(samples)
+    updated_at = {} if updated_at is None else dict(updated_at)
+    while True:
+        try:
+            packet, _ = sock.recvfrom(65535)
+        except BlockingIOError:
+            break
+        parsed = parse_glove_packet(packet)
+        if parsed is None:
+            continue
+        hand, bends = parsed
+        samples[hand] = bends
+        updated_at[hand] = time.monotonic()
+    return samples, updated_at
+
+
 def glove_sample_fresh(updated_at, now=None, timeout=0.5):
     now = time.monotonic() if now is None else now
     return updated_at is not None and 0.0 <= now - updated_at < timeout
@@ -52,6 +80,15 @@ def glove_sample_fresh(updated_at, now=None, timeout=0.5):
 
 def glove_command_allowed(authorized, hand_code, updated_at, now=None):
     return bool(authorized and hand_code in (1, 2) and glove_sample_fresh(updated_at, now))
+
+
+def controlled_glove_bends(hand, bends, disable_right_ring=False):
+    """Drop a configured faulty right ring measurement before shared storage."""
+    if hand not in ("left", "right"):
+        raise ValueError("hand must be left or right")
+    if disable_right_ring and hand == "right":
+        return {name: value for name, value in bends.items() if name != "ring"}
+    return dict(bends)
 
 
 def vrtrix_bends_to_inspire_dfx(bends, thumb_rotation=SAFE_SIM_THUMB_ROTATION):
@@ -71,6 +108,30 @@ def update_active_hand_targets(left_target, right_target, hand_code, bends):
     if hand_code == 2:
         return list(left_target), target
     raise ValueError("hand_code must be 1 (left) or 2 (right)")
+
+
+def update_inspire_hand_target(current_target, bends, disabled_fingers=()):
+    """Update one DFX hand target without inventing omitted measurements.
+
+    A finger listed as disabled is commanded fully open. Other absent finger
+    samples retain their previous target. DFX order is pinky, ring, middle,
+    index, thumb bend, thumb rotation.
+    """
+    if len(current_target) != 6:
+        raise ValueError("Inspire hand target must have six motors")
+    disabled = set(disabled_fingers)
+    if not disabled.issubset(FINGER_NAMES):
+        raise ValueError("Unknown disabled finger")
+    target = list(current_target)
+    for motor, name in enumerate(("pinky", "ring", "middle", "index", "thumb")):
+        # An explicitly disabled sensor always wins, even if an older or
+        # full-width sender still includes its value in the packet.
+        if name in disabled:
+            target[motor] = 1.0
+        elif name in bends:
+            target[motor] = 1.0 - bends[name]
+    target[5] = SAFE_SIM_THUMB_ROTATION
+    return target
 
 
 def open_glove_socket(port):

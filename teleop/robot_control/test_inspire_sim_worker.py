@@ -1,8 +1,10 @@
 import ast
 import sys
 import types
+import threading
+import time
 import unittest
-from multiprocessing import Array
+from multiprocessing import Array, Event
 from pathlib import Path
 from unittest.mock import patch
 
@@ -135,6 +137,93 @@ class InspireSimulationWorkerTest(unittest.TestCase):
         previous = controller._state_updated_at
         controller._on_hand_state(types.SimpleNamespace(states=invalid))
         self.assertEqual(controller._state_updated_at, previous)
+
+    def test_simulation_waits_for_initial_feedback_before_starting_worker(self):
+        controller = robot_hand_inspire.Inspire_Controller_DFX.__new__(
+            robot_hand_inspire.Inspire_Controller_DFX
+        )
+        controller.simulation_mode = True
+        controller._state_ready = threading.Event()
+        controller._state_lock = threading.Lock()
+        controller._state_updated_at = 0.0
+        controller._state_lost = None
+        completed = threading.Event()
+        waiter = threading.Thread(
+            target=lambda: (controller._wait_for_hand_state(timeout_s=1.0), completed.set())
+        )
+        waiter.start()
+        time.sleep(0.03)
+        self.assertFalse(completed.is_set(), "simulation skipped the initial feedback handshake")
+        with controller._state_lock:
+            controller._state_updated_at = time.monotonic()
+            controller._state_lost = [0] * 12
+        controller._state_ready.set()
+        waiter.join(1.0)
+        self.assertFalse(waiter.is_alive())
+        self.assertTrue(completed.is_set())
+
+    def test_simulation_rejects_lost_initial_feedback(self):
+        controller = robot_hand_inspire.Inspire_Controller_DFX.__new__(
+            robot_hand_inspire.Inspire_Controller_DFX
+        )
+        controller.simulation_mode = True
+        controller._state_ready = threading.Event()
+        controller._state_ready.set()
+        controller._state_lock = threading.Lock()
+        controller._state_updated_at = time.monotonic()
+        controller._state_lost = [1] + [0] * 11
+        with self.assertRaisesRegex(RuntimeError, "lost motors"):
+            controller._wait_for_hand_state(timeout_s=0.01)
+
+    def test_both_gloves_drive_nine_fingers_and_faulty_ring_is_forced_open(self):
+        controller = robot_hand_inspire.Inspire_Controller_DFX.__new__(
+            robot_hand_inspire.Inspire_Controller_DFX
+        )
+        controller.fps = 100.0
+        controller._state_lock = threading.Lock()
+        controller._state_updated_at = time.monotonic()
+        controller._state_lost = [0] * 12
+        controller.left_hand_state_array = Array("d", [1.0] * 6, lock=True)
+        controller.right_hand_state_array = Array("d", [1.0] * 6, lock=True)
+        left_input = Array("d", [0.1, 0.2, 0.3, 0.4, 0.5], lock=True)
+        right_input = Array("d", [0.15, 0.3, 0.45, 1.0, 0.6], lock=True)
+        timestamps = Array("d", [time.monotonic(), time.monotonic()], lock=True)
+        # A full-width legacy sample is accepted, but right ring is disabled by configuration.
+        valid = Array("b", [1] * 10, lock=True)
+        authorized = types.SimpleNamespace(value=True)
+        stop_event = Event()
+        outputs = []
+        controller.ctrl_dual_hand = lambda left, right: (outputs.append((list(left), list(right))), stop_event.set())
+
+        class _MotorCmd:
+            def __init__(self):
+                self.q = 0.0
+
+        class _MotorCmds:
+            def __init__(self):
+                self.cmds = []
+
+        with patch.object(robot_hand_inspire, "MotorCmds_", _MotorCmds), \
+                patch.object(robot_hand_inspire, "unitree_go_msg_dds__MotorCmd_", _MotorCmd):
+            controller.control_process(
+                left_input, right_input,
+                controller.left_hand_state_array, controller.right_hand_state_array,
+                stop_event=stop_event, glove_input=True,
+                glove_updated_at_in=timestamps, glove_authorized_in=authorized,
+                glove_finger_valid_in=valid, disable_right_ring=True,
+            )
+        self.assertEqual(len(outputs), 1)
+        left, right = outputs[0]
+        self.assertEqual(left, [0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
+        self.assertEqual(right, [0.4, 1.0, 0.55, 0.7, 0.85, 1.0])
+
+    def test_independent_glove_freshness_keeps_connected_hand_eligible(self):
+        from teleop.utils.vrtrix_glove import glove_sample_fresh
+
+        now = time.monotonic()
+        left_updated_at, right_updated_at = now, now - 0.7
+        self.assertTrue(glove_sample_fresh(left_updated_at, now=now))
+        self.assertFalse(glove_sample_fresh(right_updated_at, now=now))
 
     def test_dex3_trigger_grasp_mapping_is_unchanged(self):
         path = Path(__file__).with_name("robot_hand_unitree.py")

@@ -69,6 +69,7 @@ class G129ReachScalingTest(unittest.TestCase):
         )
 
         self.assertIn("--arm-reach-gain", result.stdout)
+        self.assertIn("--disable-right-ring", result.stdout)
 
     def test_ik_converges_within_joint_limits(self):
         left, right = self.wrist_targets()
