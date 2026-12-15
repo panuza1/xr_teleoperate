@@ -24,9 +24,10 @@ class Inspire_Controller_DFX:
         self.Unit_Test = Unit_Test
         self.simulation_mode = simulation_mode
         self.glove_input = glove_input
-        if self.glove_input and not self.simulation_mode:
-            raise ValueError("VRTRIX glove control is simulation-only")
         self._state_ready = threading.Event()
+        self._state_updated_at = 0.0
+        self._state_lost = None
+        self._state_lock = threading.Lock()
         self._stop_event = Event()
         self.hand_control_worker = None
         if self.glove_input:
@@ -49,9 +50,8 @@ class Inspire_Controller_DFX:
 
         self._wait_for_hand_state()
 
-        # A forked child cannot reliably reuse CycloneDDS writers. Simulation
-        # stays in-process; preserve the existing real-robot process behavior.
-        worker = threading.Thread if self.simulation_mode else Process
+        # Keep the DDS writer and its write loop in the process that created it.
+        worker = threading.Thread
         self.hand_control_worker = worker(target=self.control_process, args=(left_hand_array, right_hand_array,  self.left_hand_state_array, self.right_hand_state_array,
                                                                           dual_hand_data_lock, dual_hand_state_array, dual_hand_action_array, xr_motion_data_ready_in, self._stop_event,
                                                                           glove_input, glove_hand_in, glove_updated_at_in, glove_authorized_in))
@@ -61,10 +61,21 @@ class Inspire_Controller_DFX:
         logger_mp.info("Initialize Inspire_Controller_DFX OK!")
 
     def _on_hand_state(self, hand_msg):
+        if len(hand_msg.states) != 12:
+            logger_mp.error("[Inspire_Controller_DFX] Invalid state motor count; ignoring sample.")
+            return
+        values = np.asarray([motor.q for motor in hand_msg.states], dtype=np.float64)
+        lost = [int(motor.lost) for motor in hand_msg.states]
+        if not np.isfinite(values).all() or np.any(values < 0.0) or np.any(values > 1.0):
+            logger_mp.error("[Inspire_Controller_DFX] Invalid normalized state; ignoring sample.")
+            return
         for idx, id in enumerate(Inspire_Left_Hand_JointIndex):
-            self.left_hand_state_array[idx] = hand_msg.states[id].q
+            self.left_hand_state_array[idx] = values[id]
         for idx, id in enumerate(Inspire_Right_Hand_JointIndex):
-            self.right_hand_state_array[idx] = hand_msg.states[id].q
+            self.right_hand_state_array[idx] = values[id]
+        with self._state_lock:
+            self._state_updated_at = time.monotonic()
+            self._state_lost = lost
         self._state_ready.set()
 
     def _wait_for_hand_state(self, timeout_s: float = 15.0):
@@ -98,8 +109,20 @@ class Inspire_Controller_DFX:
                               stop_event = None, glove_input = False, glove_hand_in = None,
                               glove_updated_at_in = None, glove_authorized_in = None):
 
-        left_q_target  = np.full(Inspire_Num_Motors, 1.0)
-        right_q_target = np.full(Inspire_Num_Motors, 1.0)
+        if glove_input:
+            left_q_target = np.asarray(left_hand_state_array[:], dtype=np.float64)
+            right_q_target = np.asarray(right_hand_state_array[:], dtype=np.float64)
+            if (left_q_target.shape != (Inspire_Num_Motors,)
+                    or right_q_target.shape != (Inspire_Num_Motors,)
+                    or not np.isfinite(left_q_target).all()
+                    or not np.isfinite(right_q_target).all()
+                    or np.any(left_q_target < 0.0) or np.any(left_q_target > 1.0)
+                    or np.any(right_q_target < 0.0) or np.any(right_q_target > 1.0)):
+                logger_mp.error("[Inspire_Controller_DFX] Invalid measured hand state; refusing glove control.")
+                return
+        else:
+            left_q_target = np.full(Inspire_Num_Motors, 1.0)
+            right_q_target = np.full(Inspire_Num_Motors, 1.0)
 
         # initialize inspire hand's cmd msg
         self.hand_msg  = MotorCmds_()
@@ -113,6 +136,14 @@ class Inspire_Controller_DFX:
         try:
             while stop_event is None or not stop_event.is_set():
                 start_time = time.time()
+                with self._state_lock:
+                    state_age = time.monotonic() - self._state_updated_at
+                    state_lost = self._state_lost
+                if not 0.0 <= state_age < 0.5 or state_lost is None or any(state_lost):
+                    logger_mp.error("[Inspire_Controller_DFX] Hand feedback stale/lost; stopping hand publication.")
+                    if stop_event is not None:
+                        stop_event.set()
+                    break
                 if glove_input:
                     authorized = bool(glove_authorized_in.value) if glove_authorized_in is not None else False
                     glove_updated_at = glove_updated_at_in.value if glove_updated_at_in is not None else 0.0
@@ -159,6 +190,13 @@ class Inspire_Controller_DFX:
                         xr_motion_data_ready = xr_motion_data_ready_in.value
                 else:
                     xr_motion_data_ready = True
+
+                if not xr_motion_data_ready:
+                    if stop_event is None:
+                        time.sleep(1.0 / self.fps)
+                    else:
+                        stop_event.wait(1.0 / self.fps)
+                    continue
 
                 # Read left and right q_state from shared arrays
                 state_data = np.concatenate((np.array(left_hand_state_array[:]), np.array(right_hand_state_array[:])))

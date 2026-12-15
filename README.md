@@ -363,12 +363,128 @@ python3 teleop_hand_and_arm.py --arm H1_2 --input-mode controller --display-mode
 
 Run one fixed-base simulator step sequence without a viewer using
 `python3 simulate_python/h1_inspire_sim.py --robot H1 --headless --steps 100`
-(replace `H1` with `H1_2`). VRTRIX UDP hand input remains simulation-only;
-these commands do not validate physical Quest or glove hardware.
+(replace `H1` with `H1_2`). Simulation commands do not validate physical Quest
+or glove hardware.
+
+## Real H1 / H1-2 hardware preparation
+
+### Read-only preflight
+
+Run from `xr_teleoperate/teleop` after installing the Python Unitree SDK2
+dependencies. This command creates subscribers only; it never publishes a
+command or changes a robot mode. Domain 0 is the real-hardware default.
+
+```bash
+cd ../xr_teleoperate/teleop
+python3 tools/check_h1_hardware.py --robot H1 --interface enp3s0 --domain 0
+python3 tools/check_h1_hardware.py --robot H1_2 --interface enp3s0 --domain 0
+```
+
+Replace `enp3s0` with the interface connected to the robot. The checker waits
+at most 8 seconds for both `rt/lowstate` and `rt/inspire/state`, samples for 2
+seconds, and reports message rate, freshness, motor counts, finite joint
+positions/velocities, and Inspire `lost` counters. H1 uses the Go lowstate type
+with 20 motor slots and arm DDS indices `(16,17,18,19,12,13,14,15)` (left arm
+then right arm). H1-2 uses the HG type with 35 DDS slots, 27 active body motors,
+and arm indices 13–26. Inspire uses Go `MotorStates_` / `MotorCmds_`, 12 slots,
+and normalized q values in `[0,1]`; motor IDs 0–5 are right
+`pinky, ring, middle, index, thumb bend, thumb rotation`, IDs 6–11 are left in
+the same order.
+
+### Inspire DFX service
+
+Use the official
+[Unitree DFX Inspire service](https://github.com/unitreerobotics/dfx_inspire_service),
+not a second serial driver. Its README documents H1 and G1. It does not
+explicitly confirm H1-2 support. The service uses one serial path at 115200 baud
+in the source and addresses the right and left RH56 as Inspire IDs 1 and 2.
+Confirm the actual H1 cable, serial device, baud, hand IDs, connector pinout, hand firmware, power source,
+and mounting onsite; do not copy G1 electrical assumptions to H1. H1-2 hand
+support stays blocked until Unitree confirms the service is compatible.
+
+On the robot computer, install the official SDK2 C++ prerequisites first:
+
+```bash
+sudo apt install libboost-all-dev libspdlog-dev
+git clone https://github.com/unitreerobotics/unitree_sdk2.git
+cd unitree_sdk2
+mkdir build && cd build
+cmake ..
+make -j6
+sudo make install
+```
+
+Then build and start the official serial-to-DDS service:
+
+```bash
+git clone https://github.com/unitreerobotics/dfx_inspire_service.git
+cd dfx_inspire_service
+mkdir build && cd build
+cmake ..
+make -j6
+sudo ./inspire_h1 -s /dev/ttyUSB0 --network enp3s0
+```
+
+Use the onsite-confirmed serial device in place of `/dev/ttyUSB0`. Keep the
+service terminal running. The service command can access serial hardware and
+starts the hand serial-to-DDS service; it does not command a hand pose by
+itself. Do not run any sample publisher during preflight.
+
+### Commands that can move physical hardware
+
+Live teleoperation is disabled unless `--authorize-hardware-movement` and a
+matching `--confirm-hardware-mode H1` or `H1_2` are supplied. Those options are
+an explicit operator gate, not a substitute for vendor instructions. Confirm
+the correct low-level mode, recovery procedure, clear workspace, secured robot,
+physical emergency stop, power limits, and spotter before using them. The SDK
+examples and this checkout do not establish H1/H1-2 recovery requirements.
+
+Quest arm-only, after the onsite checks above:
+
+```bash
+cd ../xr_teleoperate/teleop
+python3 teleop_hand_and_arm.py --arm H1 --input-mode controller --display-mode pass-through --locomotion-input none --network-interface enp3s0 --authorize-hardware-movement --confirm-hardware-mode H1
+```
+
+For H1-2, substitute `--arm H1_2` and
+`--confirm-hardware-mode H1_2`. Quest tracking is held at the last safe arm
+target when stale; feedback loss stops arm command publication. A stopped DDS
+publisher is not a physical emergency stop.
+
+VRTRIX RH56 hand-only (H1 only; H1-2 DFX hardware compatibility is unconfirmed):
+
+```bash
+cd ../xr_teleoperate/teleop
+python3 teleop_hand_and_arm.py --arm H1 --hands-only --input-mode controller --display-mode pass-through --ee inspire_dfx --glove-port 5005 --enable-real-glove --locomotion-input none --network-interface enp3s0 --authorize-hardware-movement --confirm-hardware-mode H1
+```
+
+Combined Quest arm and VRTRIX hand control uses the same command without
+`--hands-only`. No targets are published until `r` starts teleoperation and a
+fresh valid glove packet is received. Glove packets must carry one selected
+hand and five finite normalized bends; inactive-hand targets are held. A stale
+glove packet or stale/lost hand feedback stops glove command publication.
+
+For recording, add these options to either live command:
+
+```text
+--record --task-dir ./utils/data --task-name h1_trial --task-goal "H1 teleoperation" --task-desc "onsite validation" --task-steps "arm and hand test"
+```
+
+Press `s` to start/save an episode, `q` for normal shutdown. Normal shutdown
+holds the latest measured arm position and stops software workers; homing is
+off by default. `--return-arms-home-on-exit` explicitly requests a return to
+zero and should only be used after confirming physical clearance. In an
+emergency, use the robot's physical emergency stop and onsite procedure
+immediately; do not rely on stopping DDS publication or closing this program.
+
+The command `python3 tools/check_h1_hardware.py ...` above is read-only. The
+DFX service launch opens the hand serial connection. Commands containing
+`teleop_hand_and_arm.py` can move hardware only with explicit authorization
+flags and after pressing `r`.
 
 Run the H1/H1-2 recording, VRTRIX freshness/mapping, tracking fallback, and
 G1 lifecycle regressions from the `xr_teleoperate` root:
 
 ```bash
-python3 -m unittest teleop.test_h1_readiness teleop.test_h1_recording teleop.utils.test_vrtrix_glove teleop.utils.test_xr_tracking_fallback teleop.robot_control.test_arm_controller_shutdown teleop.robot_control.test_arm_only_message_equivalence teleop.test_controller_locomotion
+python3 -m unittest teleop.test_h1_preflight teleop.test_h1_readiness teleop.test_h1_recording teleop.utils.test_vrtrix_glove teleop.utils.test_xr_tracking_fallback teleop.robot_control.test_inspire_sim_worker teleop.robot_control.test_arm_controller_shutdown teleop.robot_control.test_arm_only_message_equivalence teleop.robot_control.test_h1_safety_gates teleop.test_controller_locomotion
 ```

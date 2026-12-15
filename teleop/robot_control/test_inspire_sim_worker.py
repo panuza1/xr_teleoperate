@@ -1,11 +1,28 @@
 import ast
+import sys
+import types
 import unittest
+from multiprocessing import Array
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 
-from teleop.robot_control import robot_hand_inspire
+from teleop.robot_control.test_arm_only_message_equivalence import _module_stubs
+
+_stubs = _module_stubs()
+_stubs["unitree_sdk2py.idl.unitree_go.msg.dds_"].MotorCmds_ = object
+_stubs["unitree_sdk2py.idl.unitree_go.msg.dds_"].MotorStates_ = object
+_stubs["unitree_sdk2py.idl.default"].unitree_go_msg_dds__MotorCmd_ = object
+_hand_retargeting = types.ModuleType("teleop.robot_control.hand_retargeting")
+_hand_retargeting.HandRetargeting = lambda *_args: object()
+_hand_retargeting.HandType = types.SimpleNamespace(INSPIRE_HAND=1, INSPIRE_HAND_Unit_Test=2)
+_stubs[_hand_retargeting.__name__] = _hand_retargeting
+_source = Path(__file__).with_name("robot_hand_inspire.py")
+robot_hand_inspire = types.ModuleType("robot_hand_inspire_test")
+robot_hand_inspire.__file__ = str(_source)
+with patch.dict(sys.modules, _stubs):
+    exec(compile(_source.read_text(encoding="utf-8"), str(_source), "exec"), robot_hand_inspire.__dict__)
 
 
 class _Endpoint:
@@ -71,14 +88,14 @@ class InspireSimulationWorkerTest(unittest.TestCase):
         self.assertTrue(_Thread.instances[0].started)
         self.assertFalse(_Process.instances)
 
-    def test_real_robot_keeps_process_worker(self):
+    def test_real_robot_keeps_dds_writer_in_creating_process_thread(self):
         self.make_controller(False)
-        self.assertTrue(_Process.instances[0].started)
-        self.assertFalse(_Thread.instances)
+        self.assertTrue(_Thread.instances[0].started)
+        self.assertFalse(_Process.instances)
 
     def test_worker_stop_is_bounded_and_idempotent(self):
         controller = self.make_controller(False)
-        worker = _Process.instances[0]
+        worker = _Thread.instances[0]
         self.assertTrue(controller.stop())
         self.assertFalse(worker.is_alive())
         self.assertEqual(worker.join_calls, 1)
@@ -96,6 +113,28 @@ class InspireSimulationWorkerTest(unittest.TestCase):
             [joint.value for joint in robot_hand_inspire.Inspire_Left_Hand_JointIndex],
             list(range(6, 12)),
         )
+
+    def test_inspire_feedback_validation_and_left_right_mapping(self):
+        controller = robot_hand_inspire.Inspire_Controller_DFX.__new__(
+            robot_hand_inspire.Inspire_Controller_DFX
+        )
+        controller.left_hand_state_array = Array("d", 6, lock=True)
+        controller.right_hand_state_array = Array("d", 6, lock=True)
+        controller._state_lock = robot_hand_inspire.threading.Lock()
+        controller._state_ready = robot_hand_inspire.threading.Event()
+        controller._state_updated_at = 0.0
+        controller._state_lost = None
+        states = [types.SimpleNamespace(q=index / 12, lost=0) for index in range(12)]
+        controller._on_hand_state(types.SimpleNamespace(states=states))
+        self.assertEqual(list(controller.right_hand_state_array[:]), [i / 12 for i in range(6)])
+        self.assertEqual(list(controller.left_hand_state_array[:]), [i / 12 for i in range(6, 12)])
+        self.assertTrue(controller._state_ready.is_set())
+
+        invalid = [types.SimpleNamespace(q=0.5, lost=0) for _ in range(12)]
+        invalid[0].q = float("nan")
+        previous = controller._state_updated_at
+        controller._on_hand_state(types.SimpleNamespace(states=invalid))
+        self.assertEqual(controller._state_updated_at, previous)
 
     def test_dex3_trigger_grasp_mapping_is_unchanged(self):
         path = Path(__file__).with_name("robot_hand_unitree.py")

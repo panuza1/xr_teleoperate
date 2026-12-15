@@ -96,7 +96,7 @@ class ArmControllerShutdownTest(unittest.TestCase):
     def setUp(self):
         _Publisher.instances.clear()
 
-    def test_keyboard_quit_homes_only_with_confirmed_stop_and_fresh_state(self):
+    def test_shutdown_holds_by_default_and_homes_only_when_explicitly_requested(self):
         path = Path(__file__).parents[1] / "teleop_hand_and_arm.py"
         tree = ast.parse(path.read_text(encoding="utf-8"))
         main_try = next(node for node in ast.walk(tree) if isinstance(node, ast.Try)
@@ -104,11 +104,11 @@ class ArmControllerShutdownTest(unittest.TestCase):
                                 for handler in node.handlers))
         on_press = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "on_press")
         for reason, flag, loco_ok, fresh, stopped, sim, expected in (
-            ("keyboard_quit", False, True, True, False, False, True),
+            ("keyboard_quit", False, True, True, False, False, False),
             ("keyboard_quit", False, False, True, False, False, False),
             ("keyboard_quit", False, True, False, False, False, False),
             ("keyboard_quit", False, True, True, True, False, False),
-            ("keyboard_quit", False, True, False, False, True, True),
+            ("keyboard_quit", False, True, False, False, True, False),
             ("keyboard_interrupt", True, True, True, False, False, False),
             ("exception", True, True, True, False, False, False),
             ("controller_exit", False, True, True, False, False, False),
@@ -324,8 +324,7 @@ class ArmControllerShutdownTest(unittest.TestCase):
         self.assertLess(ee_stop_line, restore_line)
         source = path.read_text(encoding="utf-8")
         self.assertIn("--return-arms-home-on-exit", source)
-        self.assertIn('EXIT_REASON == "keyboard_quit"', source)
-        self.assertIn('EXIT_REASON == "controller_exit"', source)
+        self.assertIn('EXIT_REASON in ("keyboard_quit", "controller_exit")', source)
         self.assertIn('EXIT_REASON = "keyboard_interrupt"', source)
         self.assertIn('EXIT_REASON = "exception"', source)
         self.assertIn("loco_wrapper.stop_motion()", source)

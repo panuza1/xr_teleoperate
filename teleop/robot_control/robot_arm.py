@@ -68,6 +68,19 @@ def _zero_lowstate(state_cls):
     return state
 
 
+def _limit_velocity_step(current, target, velocity_limits, dt):
+    current = np.asarray(current, dtype=np.float64)
+    target = np.asarray(target, dtype=np.float64)
+    velocity_limits = np.asarray(velocity_limits, dtype=np.float64)
+    if (current.shape != target.shape or target.shape != velocity_limits.shape
+            or not np.isfinite(current).all() or not np.isfinite(target).all()
+            or not np.isfinite(velocity_limits).all() or dt <= 0
+            or np.any(velocity_limits <= 0)):
+        raise ValueError("invalid measured state or target for velocity limiting")
+    max_delta = velocity_limits * dt
+    return current + np.clip(target - current, -max_delta, max_delta)
+
+
 class DataBuffer:
     def __init__(self):
         self.data = None
@@ -92,6 +105,16 @@ class _ArmControllerLifecycle:
         self._stop_event = threading.Event()
         self.publish_thread = None
         self.subscribe_thread = None
+
+    def _fresh_valid_state(self, max_age=0.5):
+        state, updated_at = self.lowstate_buffer.GetDataWithTimestamp()
+        if state is None or not 0.0 <= time.monotonic() - updated_at < max_age:
+            return False
+        try:
+            values = np.asarray([[motor.q, motor.dq] for motor in state.motor_state], dtype=np.float64)
+        except (AttributeError, TypeError, ValueError):
+            return False
+        return values.shape[0] >= self.expected_body_motors and np.isfinite(values).all()
 
     def stop(self, timeout=1.0):
         stop_event = getattr(self, "_stop_event", None)
@@ -757,6 +780,14 @@ class G1_23_JointIndex(IntEnum):
     kNotUsedJoint5 = 34
 
 class H1_2_ArmController(_ArmControllerLifecycle):
+    expected_body_motors = 35
+    ARM_POSITION_LIMITS = np.array([
+        [-3.14, 1.57], [-0.38, 3.4], [-2.66, 3.01], [-0.95, 3.18],
+        [-3.01, 2.75], [-0.47, 0.47], [-1.27, 1.27],
+        [-3.14, 1.57], [-3.4, 0.38], [-3.01, 2.66], [-0.95, 3.18],
+        [-2.75, 3.01], [-0.47, 0.47], [-1.27, 1.27],
+    ], dtype=np.float64)
+    ARM_VELOCITY_LIMITS = np.array([9, 9, 20, 20, 31.4, 31.4, 31.4] * 2, dtype=np.float64)
     def __init__(self, motion_mode = False, simulation_mode = False):
         self._init_lifecycle()
         self.simulation_mode = simulation_mode
@@ -818,9 +849,15 @@ class H1_2_ArmController(_ArmControllerLifecycle):
 
         self.all_motor_q = np.array([motor.q for motor in lowstate.motor_state[:35]])
         self.q_target = np.array([self.all_motor_q[id] for id in H1_2_JointArmIndex])
-        if self.all_motor_q.shape != (35,) or not np.isfinite(self.all_motor_q).all():
+        all_motor_dq = np.array([motor.dq for motor in lowstate.motor_state[:35]])
+        if (self.all_motor_q.shape != (35,) or all_motor_dq.shape != (35,)
+                or not np.isfinite(self.all_motor_q).all() or not np.isfinite(all_motor_dq).all()):
             self.stop()
-            raise RuntimeError("H1_2_ArmController received invalid motor positions.")
+            raise RuntimeError("H1_2_ArmController received invalid motor position or velocity state.")
+        if (np.any(self.q_target < self.ARM_POSITION_LIMITS[:, 0])
+                or np.any(self.q_target > self.ARM_POSITION_LIMITS[:, 1])):
+            self.stop()
+            raise RuntimeError("H1_2 measured arm state is outside validated joint limits.")
         logger_mp.info(f"Current all body motor state q:\n{self.all_motor_q} \n")
         logger_mp.info(f"Current two arms motor state q:\n{self.get_current_dual_arm_q()}\n")
         logger_mp.info("Lock all joints except two arms...")
@@ -879,14 +916,26 @@ class H1_2_ArmController(_ArmControllerLifecycle):
         while not self._stop_event.is_set():
             start_time = time.time()
 
+            if not self._fresh_valid_state():
+                logger_mp.error("[H1_2_ArmController] Lowstate stale or invalid; stopping command publication.")
+                self._stop_event.set()
+                break
+
             with self.ctrl_lock:
                 arm_q_target     = self.q_target
                 arm_tauff_target = self.tauff_target
 
-            if self.simulation_mode:
-                cliped_arm_q_target = arm_q_target
-            else:
-                cliped_arm_q_target = self.clip_arm_q_target(arm_q_target, velocity_limit = self.arm_velocity_limit)
+            arm_q_target = np.asarray(arm_q_target, dtype=np.float64)
+            if (arm_q_target.shape != (14,) or not np.isfinite(arm_q_target).all()
+                    or np.any(arm_q_target < self.ARM_POSITION_LIMITS[:, 0])
+                    or np.any(arm_q_target > self.ARM_POSITION_LIMITS[:, 1])):
+                logger_mp.error("[H1_2_ArmController] Invalid or out-of-limit arm target; stopping command publication.")
+                self._stop_event.set()
+                break
+            current_q = self.get_current_dual_arm_q()
+            cliped_arm_q_target = _limit_velocity_step(
+                current_q, arm_q_target, self.ARM_VELOCITY_LIMITS, self.control_dt
+            )
 
             for idx, id in enumerate(H1_2_JointArmIndex):
                 self.msg.motor_cmd[id].q = cliped_arm_q_target[idx]
@@ -909,9 +958,16 @@ class H1_2_ArmController(_ArmControllerLifecycle):
 
     def ctrl_dual_arm(self, q_target, tauff_target):
         '''Set control target values q & tau of the left and right arm motors.'''
+        q_target = np.asarray(q_target, dtype=np.float64)
+        tauff_target = np.asarray(tauff_target, dtype=np.float64)
+        if (q_target.shape != (14,) or tauff_target.shape != (14,)
+                or not np.isfinite(q_target).all() or not np.isfinite(tauff_target).all()
+                or np.any(q_target < self.ARM_POSITION_LIMITS[:, 0])
+                or np.any(q_target > self.ARM_POSITION_LIMITS[:, 1])):
+            raise ValueError("H1-2 IK target must be finite and within validated arm joint limits")
         with self.ctrl_lock:
-            self.q_target = q_target
-            self.tauff_target = tauff_target
+            self.q_target = q_target.copy()
+            self.tauff_target = tauff_target.copy()
 
     def get_mode_machine(self):
         '''Return current dds mode machine.'''
@@ -1054,6 +1110,12 @@ class H1_2_JointIndex(IntEnum):
     kNotUsedJoint7 = 34
 
 class H1_ArmController(_ArmControllerLifecycle):
+    expected_body_motors = 20
+    ARM_POSITION_LIMITS = np.array([
+        [-2.87, 2.87], [-0.34, 3.11], [-1.3, 4.45], [-1.25, 2.61],
+        [-2.87, 2.87], [-3.11, 0.34], [-4.45, 1.3], [-1.25, 2.61],
+    ], dtype=np.float64)
+    ARM_VELOCITY_LIMITS = np.array([9, 9, 20, 20] * 2, dtype=np.float64)
     def __init__(self, simulation_mode = False):
         self._init_lifecycle()
         self.simulation_mode = simulation_mode
@@ -1107,9 +1169,15 @@ class H1_ArmController(_ArmControllerLifecycle):
 
         self.all_motor_q = np.array([motor.q for motor in lowstate.motor_state[:20]])
         self.q_target = np.array([self.all_motor_q[id] for id in H1_JointArmIndex])
-        if self.all_motor_q.shape != (20,) or not np.isfinite(self.all_motor_q).all():
+        all_motor_dq = np.array([motor.dq for motor in lowstate.motor_state[:20]])
+        if (self.all_motor_q.shape != (20,) or all_motor_dq.shape != (20,)
+                or not np.isfinite(self.all_motor_q).all() or not np.isfinite(all_motor_dq).all()):
             self.stop()
-            raise RuntimeError("H1_ArmController received invalid motor positions.")
+            raise RuntimeError("H1_ArmController received invalid motor position or velocity state.")
+        if (np.any(self.q_target < self.ARM_POSITION_LIMITS[:, 0])
+                or np.any(self.q_target > self.ARM_POSITION_LIMITS[:, 1])):
+            self.stop()
+            raise RuntimeError("H1 measured arm state is outside validated joint limits.")
         logger_mp.info(f"Current all body motor state q:\n{self.all_motor_q} \n")
         logger_mp.info(f"Current two arms motor state q:\n{self.get_current_dual_arm_q()}\n")
         logger_mp.info("Lock all joints except two arms...")
@@ -1156,14 +1224,26 @@ class H1_ArmController(_ArmControllerLifecycle):
         while not self._stop_event.is_set():
             start_time = time.time()
 
+            if not self._fresh_valid_state():
+                logger_mp.error("[H1_ArmController] Lowstate stale or invalid; stopping command publication.")
+                self._stop_event.set()
+                break
+
             with self.ctrl_lock:
                 arm_q_target     = self.q_target
                 arm_tauff_target = self.tauff_target
 
-            if self.simulation_mode:
-                cliped_arm_q_target = arm_q_target
-            else:
-                cliped_arm_q_target = self.clip_arm_q_target(arm_q_target, velocity_limit = self.arm_velocity_limit)
+            arm_q_target = np.asarray(arm_q_target, dtype=np.float64)
+            if (arm_q_target.shape != (8,) or not np.isfinite(arm_q_target).all()
+                    or np.any(arm_q_target < self.ARM_POSITION_LIMITS[:, 0])
+                    or np.any(arm_q_target > self.ARM_POSITION_LIMITS[:, 1])):
+                logger_mp.error("[H1_ArmController] Invalid or out-of-limit arm target; stopping command publication.")
+                self._stop_event.set()
+                break
+            current_q = self.get_current_dual_arm_q()
+            cliped_arm_q_target = _limit_velocity_step(
+                current_q, arm_q_target, self.ARM_VELOCITY_LIMITS, self.control_dt
+            )
 
             for idx, id in enumerate(H1_JointArmIndex):
                 self.msg.motor_cmd[id].q = cliped_arm_q_target[idx]
@@ -1186,9 +1266,16 @@ class H1_ArmController(_ArmControllerLifecycle):
 
     def ctrl_dual_arm(self, q_target, tauff_target):
         '''Set control target values q & tau of the left and right arm motors.'''
+        q_target = np.asarray(q_target, dtype=np.float64)
+        tauff_target = np.asarray(tauff_target, dtype=np.float64)
+        if (q_target.shape != (8,) or tauff_target.shape != (8,)
+                or not np.isfinite(q_target).all() or not np.isfinite(tauff_target).all()
+                or np.any(q_target < self.ARM_POSITION_LIMITS[:, 0])
+                or np.any(q_target > self.ARM_POSITION_LIMITS[:, 1])):
+            raise ValueError("H1 IK target must be finite and within validated arm joint limits")
         with self.ctrl_lock:
-            self.q_target = q_target
-            self.tauff_target = tauff_target
+            self.q_target = q_target.copy()
+            self.tauff_target = tauff_target.copy()
     
     def get_current_motor_q(self):
         '''Return current state q of all body motors.'''

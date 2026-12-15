@@ -96,6 +96,21 @@ def _restore_g1_mode(motion_switcher, arm, motion_mode, simulation_mode,
     logger_mp.error(f"Restore G1 mode: Failed (status={status}, result={result})")
     return False
 
+
+def hardware_authorization_error(arm, simulation_mode, authorized, confirmed_mode,
+                                inspire_dfx=False):
+    if simulation_mode or arm not in ("H1", "H1_2"):
+        if authorized or confirmed_mode is not None:
+            return "hardware authorization options apply only to physical H1/H1-2 runs"
+        return None
+    if not authorized:
+        return "physical H1/H1-2 movement is disabled; pass --authorize-hardware-movement after onsite safety checks"
+    if confirmed_mode != arm:
+        return f"physical {arm} requires --confirm-hardware-mode {arm}"
+    if arm == "H1_2" and inspire_dfx:
+        return "official DFX service documents H1/G1 only; H1-2 hand compatibility is unconfirmed and blocked"
+    return None
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     # basic control parameters
@@ -105,7 +120,9 @@ if __name__ == '__main__':
     parser.add_argument('--arm', type=str, choices=['G1_29', 'G1_23', 'H1_2', 'H1', 'H2'], default='G1_29', help='Select arm controller')
     parser.add_argument('--arm-reach-gain', type=float, default=1.0, help='Shoulder-relative wrist reach gain for G1_29')
     parser.add_argument('--ee', type=str, choices=['dex1', 'dex3', 'inspire_ftp', 'inspire_dfx', 'brainco'], help='Select end effector controller')
-    parser.add_argument('--glove-port', type=int, help='VRTRIX glove UDP port (simulation-only; requires controller input and Inspire DFX).')
+    parser.add_argument('--glove-port', type=int, help='VRTRIX UDP port; requires controller input and Inspire DFX.')
+    parser.add_argument('--enable-real-glove', action='store_true', help='Explicitly enable live VRTRIX-to-Inspire hand commands.')
+    parser.add_argument('--hands-only', action='store_true', help='Disable arm IK and arm command publication; requires VRTRIX Inspire DFX.')
     # network parameters
     parser.add_argument('--img-server-ip', type=str, default='192.168.123.164', help='IP address of image server, used by teleimager and televuer')
     parser.add_argument('--image-transport', choices=['auto', 'webrtc', 'zmq'], default='auto',
@@ -119,10 +136,14 @@ if __name__ == '__main__':
                         help='Bounded LocoClient RPC timeout in seconds (0.01 to 0.5).')
     parser.add_argument('--headless', action='store_true', help='Enable headless mode (no display)')
     parser.add_argument('--sim', action = 'store_true', help = 'Enable isaac simulation mode')
+    parser.add_argument('--authorize-hardware-movement', action='store_true',
+                        help='Explicitly authorize physical H1/H1-2 movement for this run.')
+    parser.add_argument('--confirm-hardware-mode', choices=['H1', 'H1_2'],
+                        help='Confirm the selected robot is in the vendor-approved low-level arm mode and onsite recovery procedure is ready.')
     parser.add_argument('--ipc', action = 'store_true', help = 'Enable IPC server to handle input; otherwise enable sshkeyboard')
     parser.add_argument('--affinity', action = 'store_true', help = 'Enable high priority and set CPU affinity mode')
     parser.add_argument('--return-arms-home-on-exit', action='store_true',
-                        help='Also return arms to zero on controller exit; q returns home by default.')
+                        help='Move arms to zero on exit after a clean operator stop; requires adequate clearance.')
     # record mode and task info
     parser.add_argument('--record', action = 'store_true', help = 'Enable data recording mode')
     parser.add_argument('--task-dir', type = str, default = './utils/data/', help = 'path to save data')
@@ -143,10 +164,22 @@ if __name__ == '__main__':
     if args.glove_port is not None:
         if not 1 <= args.glove_port <= 65535:
             parser.error("--glove-port must be between 1 and 65535")
-        if not args.sim:
-            parser.error("VRTRIX glove control is simulation-only; pass --sim")
         if args.input_mode != "controller" or args.ee != "inspire_dfx":
             parser.error("--glove-port requires --input-mode controller --ee inspire_dfx")
+        if not args.sim and not args.enable_real_glove:
+            parser.error("live VRTRIX hand control requires --enable-real-glove")
+        if not args.sim and args.arm not in ("H1", "H1_2"):
+            parser.error("live VRTRIX hand control requires explicit --arm H1 or --arm H1_2 selection")
+    elif args.enable_real_glove:
+        parser.error("--enable-real-glove requires --glove-port")
+    if args.hands_only and (args.ee != "inspire_dfx" or args.glove_port is None):
+        parser.error("--hands-only requires --ee inspire_dfx --glove-port")
+    authorization_error = hardware_authorization_error(
+        args.arm, args.sim, args.authorize_hardware_movement,
+        args.confirm_hardware_mode, inspire_dfx=args.ee == "inspire_dfx",
+    )
+    if authorization_error:
+        parser.error(authorization_error)
     if args.input_mode == "body-controller" and args.ee:
         parser.error("--input-mode body-controller is arms-only and cannot be combined with --ee")
     hand_tracking_input = args.input_mode in ('hand', 'hybrid')
@@ -251,7 +284,7 @@ if __name__ == '__main__':
         else:
             if args.sim:
                 logger_mp.info("Simulation mode: skip physical robot debug-mode switch.")
-            else:
+            elif not args.hands_only:
                 motion_switcher = MotionSwitcher()
                 status, result = motion_switcher.Enter_Debug_Mode()
                 debug_mode_was_entered = (
@@ -266,7 +299,9 @@ if __name__ == '__main__':
                     )
 
         # arm
-        if args.arm == "G1_29":
+        if args.hands_only:
+            arm_ik = arm_ctrl = None
+        elif args.arm == "G1_29":
             arm_ik = G1_29_ArmIK(reach_gain=args.arm_reach_gain)
             arm_ctrl = G1_29_ArmController(motion_mode=args.motion, simulation_mode=args.sim)
         elif args.arm == "G1_23":
@@ -432,7 +467,8 @@ if __name__ == '__main__':
                     tv_wrapper.render_to_xr(head_img.bgr)
 
         logger_mp.info("---------------------🚀start Tracking🚀-------------------------")
-        arm_ctrl.speed_gradual_max()
+        if arm_ctrl is not None:
+            arm_ctrl.speed_gradual_max()
 
         head_img = None
         left_wrist_img = None
@@ -485,11 +521,23 @@ if __name__ == '__main__':
                         glove_hand.value = 1 if hand == "left" else 2
                 with glove_authorized.get_lock():
                     glove_authorized.value = bool(START)
+            hand_tracking_valid = True
             if args.ee in ("dex3", "inspire_ftp", "inspire_dfx", "brainco") and hand_tracking_input:
-                with left_hand_pos_array.get_lock():
-                    left_hand_pos_array[:] = tele_data.left_hand_pos.flatten()
-                with right_hand_pos_array.get_lock():
-                    right_hand_pos_array[:] = tele_data.right_hand_pos.flatten()
+                left_hand = np.asarray(tele_data.left_hand_pos, dtype=np.float64)
+                right_hand = np.asarray(tele_data.right_hand_pos, dtype=np.float64)
+                if args.ee == "inspire_dfx":
+                    hand_updated_at = tele_data.hand_data_updated_at
+                    hand_tracking_valid = (
+                        left_hand.shape == (25, 3) and right_hand.shape == (25, 3)
+                        and np.isfinite(left_hand).all() and np.isfinite(right_hand).all()
+                        and hand_updated_at is not None and hand_updated_at > 0.0
+                        and 0.0 <= time.monotonic() - hand_updated_at < 0.5
+                    )
+                if hand_tracking_valid:
+                    with left_hand_pos_array.get_lock():
+                        left_hand_pos_array[:] = left_hand.flatten()
+                    with right_hand_pos_array.get_lock():
+                        right_hand_pos_array[:] = right_hand.flatten()
             elif args.ee == "brainco" and args.input_mode == "controller":
                 with left_gripper_trigger_in.get_lock():
                     left_gripper_trigger_in.value = tele_data.left_ctrl_triggerValue
@@ -517,7 +565,7 @@ if __name__ == '__main__':
             else:
                 pass
             with xr_motion_data_ready.get_lock():
-                xr_motion_data_ready.value = tele_data.motion_data_ready
+                xr_motion_data_ready.value = bool(tele_data.motion_data_ready) and hand_tracking_valid
             
             # high level control
             if duet_sim:
@@ -530,12 +578,13 @@ if __name__ == '__main__':
                     EXIT_REASON = "controller_exit"
 
             # get current robot state data.
-            current_lr_arm_q  = arm_ctrl.get_current_dual_arm_q()
-            current_lr_arm_dq = arm_ctrl.get_current_dual_arm_dq()
+            current_lr_arm_q  = arm_ctrl.get_current_dual_arm_q() if arm_ctrl is not None else np.array([])
+            current_lr_arm_dq = arm_ctrl.get_current_dual_arm_dq() if arm_ctrl is not None else np.array([])
 
             # solve ik using motor data and wrist pose, then use ik results to control arms.
             time_ik_start = time.time()
-            sol_q, sol_tauff, last_sol_q = resolve_arm_ik_target(
+            if arm_ctrl is not None:
+                sol_q, sol_tauff, last_sol_q = resolve_arm_ik_target(
                 tracking_ok=(
                     xr_tracking_ok(
                         tele_data.left_wrist_pose,
@@ -555,7 +604,6 @@ if __name__ == '__main__':
                             time.monotonic(),
                             0.5,
                         )
-                        if args.sim else True
                     )
                 ),
                 left_wrist_pose=tele_data.left_wrist_pose,
@@ -566,10 +614,14 @@ if __name__ == '__main__':
                 last_sol_q=last_sol_q,
                 tracking_fallback="hold",
                 frequency=args.frequency,
-            )
+                )
+                if not np.isfinite(np.asarray(sol_q, dtype=np.float64)).all() or not np.isfinite(np.asarray(sol_tauff, dtype=np.float64)).all():
+                    raise RuntimeError("IK returned a non-finite arm command; stopping teleoperation.")
+                arm_ctrl.ctrl_dual_arm(sol_q, sol_tauff)
+            else:
+                sol_q, sol_tauff = np.array([]), np.array([])
             time_ik_end = time.time()
             logger_mp.debug(f"ik:\t{round(time_ik_end - time_ik_start, 6)}")
-            arm_ctrl.ctrl_dual_arm(sol_q, sol_tauff)
 
             # record data
             if args.record:
@@ -754,8 +806,8 @@ if __name__ == '__main__':
         try:
             if arm_ctrl is not None:
                 return_home = (
-                    (EXIT_REASON == "keyboard_quit" or
-                     (args.return_arms_home_on_exit and EXIT_REASON == "controller_exit"))
+                    args.return_arms_home_on_exit
+                    and EXIT_REASON in ("keyboard_quit", "controller_exit")
                     and locomotion_stopped
                     and not arm_ctrl._stop_event.is_set()
                     and (args.sim or arm_ctrl.hold_current_position())
