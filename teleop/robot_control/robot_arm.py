@@ -155,6 +155,9 @@ class _ArmControllerLifecycle:
 
 
 class G1_29_ArmController(_ArmControllerLifecycle):
+    expected_body_motors = G1_29_Num_Motors
+    state_timeout = 5.0
+
     def __init__(self, motion_mode = False, simulation_mode = False):
         self._init_lifecycle()
         logger_mp.info("Initialize G1_29_ArmController...")
@@ -191,24 +194,26 @@ class G1_29_ArmController(_ArmControllerLifecycle):
         else:
             self.lowstate_subscriber = ChannelSubscriber(kTopicLowState, hg_LowState)
             self.lowstate_subscriber.Init()
-
-            # initialize subscribe thread
             self.subscribe_thread = threading.Thread(target=self._subscribe_motor_state)
             self.subscribe_thread.daemon = True
             self.subscribe_thread.start()
 
-            while not self.lowstate_buffer.GetData():
-                time.sleep(0.1)
-                logger_mp.warning("[G1_29_ArmController] Waiting to subscribe dds...")
-            logger_mp.info("[G1_29_ArmController] Subscribe dds ok.")
+            deadline = time.monotonic() + self.state_timeout
+            while not self._fresh_valid_state():
+                if self._stop_event.is_set() or time.monotonic() >= deadline:
+                    self.stop()
+                    raise RuntimeError("G1_29 requires fresh valid rt/lowstate before publishing.")
+                time.sleep(0.01)
 
         # initialize hg's lowcmd msg
         self.crc = CRC()
         self.msg = unitree_hg_msg_dds__LowCmd_()
         self.msg.mode_pr = 0
-        self.msg.mode_machine = 0 if self.simulation_mode else self.get_mode_machine()
+        self.msg.mode_machine = self.get_mode_machine()
 
-        self.all_motor_q = self.get_current_motor_q()
+        snapshot = self.lowstate_buffer.GetData()
+        self.all_motor_q = np.array([snapshot.motor_state[id].q for id in G1_29_JointIndex])
+        self.q_target = np.array([self.all_motor_q[id] for id in G1_29_JointArmIndex])
         logger_mp.debug(f"Current all body motor state q:\n{self.all_motor_q} \n")
         logger_mp.debug(f"Current two arms motor state q:\n{self.get_current_dual_arm_q()}\n")
         logger_mp.info("Lock all joints except two arms...")
@@ -245,10 +250,19 @@ class G1_29_ArmController(_ArmControllerLifecycle):
         while not self._stop_event.is_set():
             msg = self.lowstate_subscriber.Read()
             if msg is not None:
+                if getattr(msg, "mode_machine", None) is None or len(getattr(msg, "motor_state", ())) != G1_29_Num_Motors:
+                    logger_mp.error("[G1_29] Malformed lowstate, stopping controller.")
+                    self._stop_event.set()
+                    return
                 lowstate = G1_29_LowState()
+                lowstate.mode_machine = msg.mode_machine
                 for id in range(G1_29_Num_Motors):
                     lowstate.motor_state[id].q  = msg.motor_state[id].q
                     lowstate.motor_state[id].dq = msg.motor_state[id].dq
+                if not all(np.isfinite(m.q) and np.isfinite(m.dq) for m in lowstate.motor_state):
+                    logger_mp.error("[G1_29] Non-finite lowstate, stopping controller.")
+                    self._stop_event.set()
+                    return
                 self.lowstate_buffer.SetData(lowstate)
             self._stop_event.wait(0.002)
 
@@ -265,6 +279,11 @@ class G1_29_ArmController(_ArmControllerLifecycle):
 
         while not self._stop_event.is_set():
             start_time = time.time()
+
+            if not self.simulation_mode and not self._fresh_valid_state():
+                logger_mp.error("[G1_29] Lowstate stale or invalid, stopping publication.")
+                self._stop_event.set()
+                break
 
             with self.ctrl_lock:
                 arm_q_target     = self.q_target
@@ -296,15 +315,17 @@ class G1_29_ArmController(_ArmControllerLifecycle):
 
     def ctrl_dual_arm(self, q_target, tauff_target):
         '''Set control target values q & tau of the left and right arm motors.'''
+        q_target = np.asarray(q_target, dtype=np.float64)
+        tauff_target = np.asarray(tauff_target, dtype=np.float64)
+        if any(v.shape != (14,) or not np.isfinite(v).all() for v in (q_target, tauff_target)):
+            raise ValueError("G1_29 requires 14 finite joint positions and torques")
         with self.ctrl_lock:
-            self.q_target = q_target
-            self.tauff_target = tauff_target
+            self.q_target = q_target.copy()
+            self.tauff_target = tauff_target.copy()
 
     def get_mode_machine(self):
         '''Return current dds mode machine.'''
-        if self.lowstate_subscriber is None:
-            return 0
-        return self.lowstate_subscriber.Read().mode_machine
+        return 0 if self.simulation_mode else self.lowstate_buffer.GetData().mode_machine
     
     def get_current_motor_q(self):
         '''Return current state q of all body motors.'''
@@ -1153,7 +1174,7 @@ class H1_ArmController(_ArmControllerLifecycle):
             lowstate, updated_at = self.lowstate_buffer.GetDataWithTimestamp()
             if lowstate is not None and 0.0 <= time.monotonic() - updated_at < 0.5:
                 break
-            if time.monotonic() >= state_deadline:
+            if self._stop_event.is_set() or time.monotonic() >= state_deadline:
                 self.stop()
                 raise RuntimeError("H1_ArmController requires fresh lowstate before publishing.")
             time.sleep(0.05)
@@ -1206,6 +1227,10 @@ class H1_ArmController(_ArmControllerLifecycle):
         while not self._stop_event.is_set():
             msg = self.lowstate_subscriber.Read()
             if msg is not None:
+                if len(msg.motor_state) != H1_Num_Motors:
+                    logger_mp.error("[H1] Unexpected motor count, stopping controller.")
+                    self._stop_event.set()
+                    return
                 lowstate = H1_LowState()
                 for id in range(H1_Num_Motors):
                     lowstate.motor_state[id].q  = msg.motor_state[id].q

@@ -20,12 +20,13 @@ class Inspire_Controller_DFX:
                        dual_hand_action_array = None, fps = 100.0, Unit_Test = False, simulation_mode = False, xr_motion_data_ready_in = None,
                        glove_input = False, glove_hand_in = None, glove_updated_at_in = None,
                        glove_authorized_in = None, glove_finger_valid_in = None,
-                       disable_right_ring = False):
+                       disable_right_ring = False, arm_stop_event = None):
         logger_mp.info("Initialize Inspire_Controller_DFX...")
         self.fps = fps
         self.Unit_Test = Unit_Test
         self.simulation_mode = simulation_mode
         self.glove_input = glove_input
+        self.arm_stop_event = arm_stop_event
         self._state_ready = threading.Event()
         self._state_updated_at = 0.0
         self._state_lost = None
@@ -107,7 +108,11 @@ class Inspire_Controller_DFX:
         for idx, id in enumerate(Inspire_Right_Hand_JointIndex):             
             self.hand_msg.cmds[id].q = right_q_target[idx] 
 
-        self.HandCmb_publisher.Write(self.hand_msg)
+        if self.arm_stop_event is not None and self.arm_stop_event.is_set():
+            self._stop_event.set()
+            return
+        if not self._stop_event.is_set():
+            self.HandCmb_publisher.Write(self.hand_msg)
         # logger_mp.debug("hand ctrl publish ok.")
     
     def control_process(self, left_hand_array, right_hand_array, left_hand_state_array, right_hand_state_array,
@@ -190,6 +195,9 @@ class Inspire_Controller_DFX:
                                 # Preserve all non-disabled targets for a partial frame.
                                 continue
                             next_target = update_inspire_hand_target(target, bends, disabled)
+                            if not getattr(self, "simulation_mode", True):
+                                # VRTRIX sends five bends, no thumb opposition measurement.
+                                next_target[5] = target[5]
                             target[:] = next_target
                         action_data = np.concatenate((left_q_target, right_q_target))
                         state_data = np.concatenate((np.array(left_hand_state_array[:]), np.array(right_hand_state_array[:])))

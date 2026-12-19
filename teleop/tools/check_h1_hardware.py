@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only DDS preflight for Unitree H1/H1-2 and Inspire DFX."""
+"""Read-only DDS preflight for Unitree G1/H1/H1-2 and Inspire DFX."""
 
 import argparse
 import math
@@ -8,6 +8,10 @@ import time
 
 
 CONFIG = {
+    "G1_23": {"state_type": "hg", "slots": 35, "active": 23,
+              "arms": (15, 16, 17, 18, 19, 22, 23, 24, 25, 26)},
+    "G1_29": {"state_type": "hg", "slots": 35, "active": 29,
+              "arms": tuple(range(15, 29))},
     "H1": {"state_type": "go", "slots": 20, "active": 20,
            "arms": (16, 17, 18, 19, 12, 13, 14, 15)},
     "H1_2": {"state_type": "hg", "slots": 35, "active": 27,
@@ -37,8 +41,12 @@ class StateMonitor:
                 raise ValueError(f"motor slots {len(motors)} != expected {expected}")
             if len(motors) < active:
                 raise ValueError(f"active motor slots {len(motors)} < expected {active}")
-            q = [float(m.q) for m in motors[:active]]
-            dq = [float(m.dq) for m in motors[:active]]
+            # G1_23 has gaps in its motor IDs, including before the right arm.
+            if self.robot.startswith("G1") and getattr(msg, "mode_machine", None) is None:
+                raise ValueError("missing G1 mode_machine")
+            checked = motors if self.robot.startswith("G1") else motors[:active]
+            q = [float(m.q) for m in checked]
+            dq = [float(m.dq) for m in checked]
             if not all(map(math.isfinite, q + dq)):
                 raise ValueError("non-finite body joint position or velocity")
             indices = CONFIG[self.robot]["arms"]
@@ -66,7 +74,7 @@ class StateMonitor:
                 raise ValueError("Inspire normalized joint position outside [0,1]")
             with self.lock:
                 self.hand = (q, lost)
-                self.max_lost = max(lost)
+                self.max_lost = max(self.max_lost or 0, max(map(abs, lost)))
                 self.hand_times.append(now)
         except (AttributeError, TypeError, ValueError, IndexError) as exc:
             with self.lock:
@@ -112,7 +120,7 @@ def run_preflight(robot, interface=None, domain=0, timeout=8.0, sample_seconds=2
 
     sample_deadline = time.monotonic() + sample_seconds
     while time.monotonic() < sample_deadline:
-        time.sleep(min(0.02, sample_deadline - time.monotonic()))
+        time.sleep(max(0.0, min(0.02, sample_deadline - time.monotonic())))
     now = time.monotonic()
     with monitor.lock:
         body_times = list(monitor.body_times)
@@ -166,3 +174,4 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

@@ -98,14 +98,25 @@ def _restore_g1_mode(motion_switcher, arm, motion_mode, simulation_mode,
     return False
 
 
+def check_control_workers(arm, dfx):
+    if arm is not None and (arm._stop_event.is_set() or not arm.publish_thread.is_alive()
+                            or not arm.subscribe_thread.is_alive()):
+        if dfx is not None:
+            dfx._stop_event.set()
+        raise RuntimeError("Arm feedback or publisher stopped, ending teleoperation")
+    if dfx is not None and (dfx._stop_event.is_set() or not dfx.hand_control_worker.is_alive()):
+        raise RuntimeError("Inspire DFX worker stopped, ending teleoperation")
+
+
 def hardware_authorization_error(arm, simulation_mode, authorized, confirmed_mode,
-                                inspire_dfx=False):
-    if simulation_mode or arm not in ("H1", "H1_2"):
+                                inspire_dfx=False, real_glove=False):
+    g1_glove = real_glove and inspire_dfx and arm in ("G1_23", "G1_29")
+    if simulation_mode or (not g1_glove and arm not in ("H1", "H1_2")):
         if authorized or confirmed_mode is not None:
-            return "hardware authorization options apply only to physical H1/H1-2 runs"
+            return "hardware authorization options apply only to physical H1/H1-2 or G1 glove runs"
         return None
     if not authorized:
-        return "physical H1/H1-2 movement is disabled; pass --authorize-hardware-movement after onsite safety checks"
+        return f"physical {arm} movement is disabled; pass --authorize-hardware-movement after onsite safety checks"
     if confirmed_mode != arm:
         return f"physical {arm} requires --confirm-hardware-mode {arm}"
     if arm == "H1_2" and inspire_dfx:
@@ -141,8 +152,8 @@ if __name__ == '__main__':
     parser.add_argument('--headless', action='store_true', help='Enable headless mode (no display)')
     parser.add_argument('--sim', action = 'store_true', help = 'Enable isaac simulation mode')
     parser.add_argument('--authorize-hardware-movement', action='store_true',
-                        help='Explicitly authorize physical H1/H1-2 movement for this run.')
-    parser.add_argument('--confirm-hardware-mode', choices=['H1', 'H1_2'],
+                        help='Explicitly authorize physical H1/H1-2 or G1 glove movement for this run.')
+    parser.add_argument('--confirm-hardware-mode', choices=['H1', 'H1_2', 'G1_23', 'G1_29'],
                         help='Confirm the selected robot is in the vendor-approved low-level arm mode and onsite recovery procedure is ready.')
     parser.add_argument('--ipc', action = 'store_true', help = 'Enable IPC server to handle input; otherwise enable sshkeyboard')
     parser.add_argument('--affinity', action = 'store_true', help = 'Enable high priority and set CPU affinity mode')
@@ -172,8 +183,8 @@ if __name__ == '__main__':
             parser.error("--glove-port requires --input-mode controller --ee inspire_dfx")
         if not args.sim and not args.enable_real_glove:
             parser.error("live VRTRIX hand control requires --enable-real-glove")
-        if not args.sim and args.arm not in ("H1", "H1_2"):
-            parser.error("live VRTRIX hand control requires explicit --arm H1 or --arm H1_2 selection")
+        if not args.sim and args.arm not in ("H1", "H1_2", "G1_23", "G1_29"):
+            parser.error("live VRTRIX hand control requires a supported G1 or H1 variant")
     elif args.enable_real_glove:
         parser.error("--enable-real-glove requires --glove-port")
     if args.hands_only and (args.ee != "inspire_dfx" or args.glove_port is None):
@@ -181,6 +192,7 @@ if __name__ == '__main__':
     authorization_error = hardware_authorization_error(
         args.arm, args.sim, args.authorize_hardware_movement,
         args.confirm_hardware_mode, inspire_dfx=args.ee == "inspire_dfx",
+        real_glove=args.enable_real_glove,
     )
     if authorization_error:
         parser.error(authorization_error)
@@ -188,7 +200,7 @@ if __name__ == '__main__':
         parser.error("--input-mode body-controller is arms-only and cannot be combined with --ee")
     hand_tracking_input = args.input_mode in ('hand', 'hybrid')
     body_tracking_input = args.input_mode == 'body-controller'
-    controller_locomotion = controller_locomotion_enabled(args.motion, args.arm, args.locomotion_input)
+    controller_locomotion = not args.hands_only and controller_locomotion_enabled(args.motion, args.arm, args.locomotion_input)
     duet_sim = (
         args.sim and args.arm == "G1_23" and body_tracking_input
         and args.locomotion_input == "quest"
@@ -372,6 +384,7 @@ if __name__ == '__main__':
             dual_hand_state_array = Array('d', 12, lock = False)   # [output] current left, right hand state(12) data.
             dual_hand_action_array = Array('d', 12, lock = False)  # [output] current left, right hand action(12) data.
             ee_ctrl = Inspire_Controller_DFX(left_hand_pos_array, right_hand_pos_array, dual_hand_data_lock, dual_hand_state_array, dual_hand_action_array, simulation_mode=args.sim, xr_motion_data_ready_in=xr_motion_data_ready,
+                                             arm_stop_event=arm_ctrl._stop_event if arm_ctrl is not None and not args.sim else None,
                                              glove_input=args.glove_port is not None,
                                              glove_updated_at_in=glove_updated_at,
                                              glove_finger_valid_in=glove_finger_valid,
@@ -455,6 +468,8 @@ if __name__ == '__main__':
         glove_received_at = {}
         READY = True                  # now ready to (1) enter START state
         while not START and not STOP: # wait for start or stop signal.
+            if not args.sim and args.arm in ("G1_23", "G1_29", "H1", "H1_2"):
+                check_control_workers(arm_ctrl, ee_ctrl if args.ee == "inspire_dfx" else None)
             if glove_socket is not None:
                 from teleop.utils.vrtrix_glove import (
                     controlled_glove_bends, receive_latest_glove_samples,
@@ -494,6 +509,8 @@ if __name__ == '__main__':
 
         # main loop. robot start to follow VR user's motion
         while not STOP:
+            if not args.sim and args.arm in ("G1_23", "G1_29", "H1", "H1_2"):
+                check_control_workers(arm_ctrl, ee_ctrl if args.ee == "inspire_dfx" else None)
             start_time = time.time()
             # get image
             if camera_config['head_camera']['enable_zmq']:
@@ -813,6 +830,8 @@ if __name__ == '__main__':
         logger_mp.error(traceback.format_exc())
     finally:
         STOP = True
+        if ee_ctrl is not None and getattr(args, "ee", None) == "inspire_dfx":
+            ee_ctrl._stop_event.set()
         if duet_wireless_publisher is not None:
             duet_wireless_message.lx = 0.0
             duet_wireless_message.ly = 0.0
@@ -930,4 +949,4 @@ if __name__ == '__main__':
         except Exception as e:
             logger_mp.error(f"Failed to close recorder: {e}")
         logger_mp.info("✅ Finally, exiting program.")
-        exit(0)
+        exit(1 if EXIT_REASON == "exception" else 0)

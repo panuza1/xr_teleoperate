@@ -133,7 +133,7 @@ class _FakeThread:
         if self.target.__name__ != "_subscribe_motor_state":
             return
         controller = self.target.__self__
-        state = types.SimpleNamespace(motor_state=_motor_state())
+        state = types.SimpleNamespace(mode_machine=7, motor_state=_motor_state())
         controller.lowstate_buffer.SetData(state)
 
 
