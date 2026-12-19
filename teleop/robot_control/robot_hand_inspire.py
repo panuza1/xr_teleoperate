@@ -32,6 +32,7 @@ class Inspire_Controller_DFX:
         self._state_lost = None
         self._state_lock = threading.Lock()
         self._stop_event = Event()
+        self.last_glove_command = 0.0
         self.hand_control_worker = None
         if self.glove_input:
             self.hand_retargeting = None
@@ -73,11 +74,11 @@ class Inspire_Controller_DFX:
         if not np.isfinite(values).all() or np.any(values < 0.0) or np.any(values > 1.0):
             logger_mp.error("[Inspire_Controller_DFX] Invalid normalized state; ignoring sample.")
             return
-        for idx, id in enumerate(Inspire_Left_Hand_JointIndex):
-            self.left_hand_state_array[idx] = values[id]
-        for idx, id in enumerate(Inspire_Right_Hand_JointIndex):
-            self.right_hand_state_array[idx] = values[id]
         with self._state_lock:
+            for idx, id in enumerate(Inspire_Left_Hand_JointIndex):
+                self.left_hand_state_array[idx] = values[id]
+            for idx, id in enumerate(Inspire_Right_Hand_JointIndex):
+                self.right_hand_state_array[idx] = values[id]
             self._state_updated_at = time.monotonic()
             self._state_lost = lost
         self._state_ready.set()
@@ -205,6 +206,7 @@ class Inspire_Controller_DFX:
                             with dual_hand_data_lock:
                                 dual_hand_state_array[:] = state_data
                                 dual_hand_action_array[:] = action_data
+                                self.last_glove_command = time.monotonic()
                         self.ctrl_dual_hand(left_q_target, right_q_target)
                         delay = max(0.0, (1.0 / self.fps) - (time.time() - start_time))
                         if stop_event is None:

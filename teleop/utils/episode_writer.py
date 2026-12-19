@@ -1,13 +1,14 @@
 import os
-import cv2
 import json
 import datetime
 import numpy as np
 import time
-from .rerun_visualizer import RerunLogger
 from queue import Queue, Empty
 from threading import Thread
-import logging_mp
+try:
+    import logging_mp
+except ModuleNotFoundError:
+    import logging as logging_mp
 logger_mp = logging_mp.getLogger(__name__)
 
 class EpisodeWriter():
@@ -35,6 +36,7 @@ class EpisodeWriter():
         self.rerun_log = rerun_log
         if self.rerun_log:
             logger_mp.info("==> RerunLogger initializing...\n")
+            from .rerun_visualizer import RerunLogger
             self.rerun_logger = RerunLogger(prefix="online/", IdxRangeBoundary = 60, memory_limit = "300MB")
             logger_mp.info("==> RerunLogger initializing ok.\n")
         
@@ -124,10 +126,8 @@ class EpisodeWriter():
             f.write('"info": ' + json.dumps(self.info, ensure_ascii=False, indent=4) + ',\n')
             f.write('"text": ' + json.dumps(self.text, ensure_ascii=False, indent=4) + ',\n')
             f.write('"data": [\n')
+        self.failed_frames = 0
         self.first_item = True   # Flag to handle commas in JSON array
-
-        if self.rerun_log:
-            self.online_logger = RerunLogger(prefix="online/", IdxRangeBoundary = 60, memory_limit="300MB")
 
         self.is_available = False  # After the episode is created, the class is marked as unavailable until the episode is successfully saved
         logger_mp.info(f"==> New episode created: {self.episode_dir}")
@@ -144,6 +144,7 @@ class EpisodeWriter():
         sim_state=None,
         observation_timestamp=None,
         action_timestamp=None,
+        tracking_valid=None,
     ):
         # Increment the item ID
         self.item_id += 1
@@ -167,6 +168,8 @@ class EpisodeWriter():
             'audios': audios,
             'sim_state': sim_state,
         }
+        if tracking_valid is not None:
+            item_data["tracking_valid"] = tracking_valid
         # Enqueue the item data
         self.item_data_queue.put(item_data)
 
@@ -178,7 +181,8 @@ class EpisodeWriter():
                 try:
                     self._process_item_data(item_data)
                 except Exception as e:
-                    logger_mp.info(f"Error processing item_data (idx={item_data['idx']}): {e}")
+                    self.failed_frames += 1
+                    logger_mp.error(f"Error processing item_data (idx={item_data['idx']}): {e}")
                 self.item_data_queue.task_done()
             except Empty:
                 pass
@@ -193,12 +197,14 @@ class EpisodeWriter():
         depths = item_data.get('depths', {})
         audios = item_data.get('audios', {})
 
+        if colors or depths:
+            import cv2
         # Save images
         if colors:
             for idx_color, (color_key, color) in enumerate(colors.items()):
                 color_name = f'{str(idx).zfill(6)}_{color_key}.jpg'
                 if not cv2.imwrite(os.path.join(self.color_dir, color_name), color):
-                    logger_mp.info(f"Failed to save color image.")
+                    raise OSError("failed to save color image")
                 item_data['colors'][color_key] = os.path.join('colors', color_name)
 
         # Save depths
@@ -206,7 +212,7 @@ class EpisodeWriter():
             for idx_depth, (depth_key, depth) in enumerate(depths.items()):
                 depth_name = f'{str(idx).zfill(6)}_{depth_key}.jpg'
                 if not cv2.imwrite(os.path.join(self.depth_dir, depth_name), depth):
-                    logger_mp.info(f"Failed to save depth image.")
+                    raise OSError("failed to save depth image")
                 item_data['depths'][depth_key] = os.path.join('depths', depth_name)
 
         # Save audios
@@ -218,9 +224,10 @@ class EpisodeWriter():
 
         # Update episode data
         with open(self.json_path, "a", encoding="utf-8") as f:
+            payload = json.dumps(item_data, ensure_ascii=False, indent=4)
             if not self.first_item:
                 f.write(",\n")
-            f.write(json.dumps(item_data, ensure_ascii=False, indent=4))
+            f.write(payload)
             self.first_item = False
 
         # Log data if necessary
@@ -241,11 +248,14 @@ class EpisodeWriter():
         Save the episode data to a JSON file.
         """
         with open(self.json_path, "a", encoding="utf-8") as f:
-            f.write("\n]\n}")      # Close the JSON array and object
+            f.write('\n], "failed_frames": %d\n}' % self.failed_frames)      # Close the JSON array and object
 
         self.need_save = False     # Reset the save flag
         self.is_available = True   # Mark the class as available after saving
-        logger_mp.info(f"==> Episode saved successfully to {self.json_path}.")
+        if self.failed_frames:
+            logger_mp.error(f"Episode incomplete: {self.failed_frames} failed frames in {self.json_path}")
+        else:
+            logger_mp.info(f"==> Episode saved successfully to {self.json_path}.")
 
     def close(self):
         """

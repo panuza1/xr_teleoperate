@@ -13,14 +13,12 @@ class H1RecordingTest(unittest.TestCase):
                 writer = EpisodeWriter(directory, frequency=30, rerun_log=False)
                 try:
                     self.assertTrue(writer.create_episode())
-                    states = {"left_arm": list(range(dof)), "right_arm": list(range(dof)),
-                              "left_ee": list(range(6)), "right_ee": list(range(6))}
-                    actions = {"left_arm": {"qpos": list(range(dof)), "qvel": [], "torque": []},
-                               "right_arm": {"qpos": list(range(dof)), "qvel": [], "torque": []},
-                               "left_ee": {"qpos": list(range(6)), "qvel": [], "torque": []},
-                               "right_ee": {"qpos": list(range(6)), "qvel": [], "torque": []}}
+                    states = {key: {"qpos": [0.1]*size, "qvel": [], "torque": []}
+                              for key, size in (("left_arm", dof), ("right_arm", dof),
+                                                ("left_ee", 6), ("right_ee", 6))}
+                    actions = {key: dict(value) for key, value in states.items()}
                     for _ in range(3):
-                        writer.add_item(colors={}, states=states, actions=actions)
+                        writer.add_item(colors={}, states=states, actions=actions, tracking_valid=True)
                     writer.save_episode()
                     deadline = time.monotonic() + 5
                     while not writer.is_available and time.monotonic() < deadline:
@@ -28,9 +26,11 @@ class H1RecordingTest(unittest.TestCase):
                     self.assertTrue(writer.is_available, "episode writer did not finish saving")
                     data = json.loads(Path(writer.json_path).read_text())
                     self.assertEqual(len(data["data"]), 3)
+                    self.assertEqual(data["failed_frames"], 0)
                     for frame in data["data"]:
-                        self.assertEqual(len(frame["states"]["left_arm"]), dof)
-                        self.assertEqual(len(frame["states"]["right_arm"]), dof)
+                        self.assertTrue(frame["tracking_valid"])
+                        self.assertEqual(len(frame["states"]["left_arm"]["qpos"]), dof)
+                        self.assertEqual(len(frame["states"]["right_arm"]["qpos"]), dof)
                         self.assertEqual(len(frame["actions"]["left_arm"]["qpos"]), dof)
                         self.assertEqual(len(frame["actions"]["right_arm"]["qpos"]), dof)
                         self.assertEqual(len(frame["actions"]["left_ee"]["qpos"]), 6)

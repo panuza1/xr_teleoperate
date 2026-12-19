@@ -1,4 +1,5 @@
 import numpy as np
+from teleop.tools.arm_limits import LIMITS, check_arm
 import threading
 import time
 from enum import IntEnum
@@ -26,12 +27,7 @@ H2_Num_Motors = 35
 
 G1_23_STATE_TIMEOUT = 5.0
 G1_23_STATE_MAX_AGE = 0.5
-G1_23_ARM_POSITION_LIMITS = np.array([
-    [-3.0892, 2.6704], [-1.5882, 2.2515], [-2.618, 2.618],
-    [-1.0472, 2.0944], [-1.972222054, 1.972222054],
-    [-3.0892, 2.6704], [-2.2515, 1.5882], [-2.618, 2.618],
-    [-1.0472, 2.0944], [-1.972222054, 1.972222054],
-], dtype=np.float64)
+G1_23_ARM_POSITION_LIMITS = np.array(LIMITS["G1_23"], dtype=np.float64)
 
 class MotorState:
     def __init__(self):
@@ -319,6 +315,8 @@ class G1_29_ArmController(_ArmControllerLifecycle):
         tauff_target = np.asarray(tauff_target, dtype=np.float64)
         if any(v.shape != (14,) or not np.isfinite(v).all() for v in (q_target, tauff_target)):
             raise ValueError("G1_29 requires 14 finite joint positions and torques")
+        if not self.simulation_mode:
+            check_arm("G1_29", q_target)
         with self.ctrl_lock:
             self.q_target = q_target.copy()
             self.tauff_target = tauff_target.copy()
@@ -465,6 +463,7 @@ class G1_29_JointIndex(IntEnum):
     kNotUsedJoint5 = 34
 
 class G1_23_ArmController(_ArmControllerLifecycle):
+    expected_body_motors = G1_23_Num_Motors
     def __init__(self, motion_mode = False, simulation_mode = False, lowcmd_topic = None):
         self._init_lifecycle()
         self.simulation_mode = simulation_mode
@@ -663,6 +662,12 @@ class G1_23_ArmController(_ArmControllerLifecycle):
 
     def ctrl_dual_arm(self, q_target, tauff_target):
         '''Set control target values q & tau of the left and right arm motors.'''
+        q_target = np.asarray(q_target, dtype=np.float64).copy()
+        tauff_target = np.asarray(tauff_target, dtype=np.float64).copy()
+        if any(v.shape != (10,) or not np.isfinite(v).all() for v in (q_target, tauff_target)):
+            raise ValueError("G1_23 requires 10 finite joint positions and torques")
+        if not self.simulation_mode:
+            check_arm("G1_23", q_target)
         with self.ctrl_lock:
             self.q_target = q_target
             self.tauff_target = tauff_target
@@ -1132,10 +1137,7 @@ class H1_2_JointIndex(IntEnum):
 
 class H1_ArmController(_ArmControllerLifecycle):
     expected_body_motors = 20
-    ARM_POSITION_LIMITS = np.array([
-        [-2.87, 2.87], [-0.34, 3.11], [-1.3, 4.45], [-1.25, 2.61],
-        [-2.87, 2.87], [-3.11, 0.34], [-4.45, 1.3], [-1.25, 2.61],
-    ], dtype=np.float64)
+    ARM_POSITION_LIMITS = np.array(LIMITS["H1"], dtype=np.float64)
     ARM_VELOCITY_LIMITS = np.array([9, 9, 20, 20] * 2, dtype=np.float64)
     def __init__(self, simulation_mode = False):
         self._init_lifecycle()

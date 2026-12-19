@@ -3,6 +3,11 @@
 
 import argparse
 import math
+if __package__:
+    from .arm_limits import LIMITS, check_arm
+else:
+    from arm_limits import LIMITS, check_arm
+
 import threading
 import time
 
@@ -52,6 +57,8 @@ class StateMonitor:
             indices = CONFIG[self.robot]["arms"]
             if max(indices) >= len(motors):
                 raise ValueError("arm joint index is outside motor array")
+            if self.robot in LIMITS:
+                check_arm(self.robot, [q[i] for i in indices])
             with self.lock:
                 self.body = (q, dq)
                 self.body_times.append(now)

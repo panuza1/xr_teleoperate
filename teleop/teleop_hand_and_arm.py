@@ -167,7 +167,24 @@ if __name__ == '__main__':
     parser.add_argument('--task-desc', type = str, default = 'task description', help = 'task description for recording at json file')
     parser.add_argument('--task-steps', type = str, default = 'step1: do this; step2: do that;', help = 'task steps for recording at json file')
 
+    parser.add_argument("--record-demo", action="store_true", help="Record real hybrid demonstrations with ZMQ head RGB")
+    parser.add_argument("--policy", help="Run a visual Inspire policy after explicit hardware authorization and r")
+    parser.add_argument("--policy-seconds", type=float, default=5)
     args = parser.parse_args()
+    if args.record_demo:
+        if (args.sim or args.glove_port is None or args.hands_only or args.locomotion_input != "none"
+                or args.arm not in ("H1", "G1_23", "G1_29")):
+            parser.error("--record-demo requires real dual-glove arm teleop with --locomotion-input none")
+        args.record = True
+    policy = None
+    if args.policy is not None:
+        from teleop.tools.manipulation import load_policy, run_policy
+        if (args.sim or args.glove_port is not None or args.record or args.hands_only or args.ipc
+                or args.arm not in ("H1", "G1_23", "G1_29") or args.ee != "inspire_dfx"
+                or args.locomotion_input != "none" or not args.network_interface
+                or args.return_arms_home_on_exit or not 0 < args.policy_seconds <= 10):
+            parser.error("policy requires local real Inspire arm control, explicit NIC, no locomotion or other inputs, 0 < seconds <= 10")
+        policy = load_policy(args.policy, args.arm, args.disable_right_ring)
     if not 0.01 <= args.locomotion_rpc_timeout <= 0.5:
         parser.error("--locomotion-rpc-timeout must be between 0.01 and 0.5 seconds")
     if args.sim and args.network_interface not in (None, "lo"):
@@ -192,7 +209,7 @@ if __name__ == '__main__':
     authorization_error = hardware_authorization_error(
         args.arm, args.sim, args.authorize_hardware_movement,
         args.confirm_hardware_mode, inspire_dfx=args.ee == "inspire_dfx",
-        real_glove=args.enable_real_glove,
+        real_glove=args.enable_real_glove or policy is not None,
     )
     if authorization_error:
         parser.error(authorization_error)
@@ -250,7 +267,7 @@ if __name__ == '__main__':
             listen_keyboard_thread.start()
 
         # Passthrough uses Quest's cameras directly and does not need an image server.
-        if args.display_mode == 'pass-through':
+        if args.display_mode == 'pass-through' and not args.record_demo and policy is None:
             img_client = None
             camera_config = {
                 name: {'enable_zmq': False, 'enable_webrtc': False, 'binocular': True,
@@ -264,6 +281,8 @@ if __name__ == '__main__':
         head_camera_config = camera_config['head_camera']
         use_webrtc = head_camera_config['enable_webrtc']
         use_zmq = head_camera_config['enable_zmq']
+        if (args.record_demo or policy is not None) and not use_zmq:
+            raise RuntimeError("Visual demonstrations and policies require ZMQ head RGB")
         if args.image_transport == 'webrtc':
             if not use_webrtc:
                 raise ValueError("WebRTC is disabled in the image server camera config.")
@@ -278,7 +297,10 @@ if __name__ == '__main__':
         )
 
         # televuer_wrapper: obtain hand pose data from the XR device and transmit the robot's head camera image to the XR device.
-        tv_wrapper = TeleVuerWrapper(use_hand_tracking=hand_tracking_input,
+        if policy is not None:
+            xr_need_local_img = False
+        else:
+            tv_wrapper = TeleVuerWrapper(use_hand_tracking=hand_tracking_input,
                                      use_body_tracking=body_tracking_input,
                                      use_controller_input=args.input_mode in ("controller", "hybrid", "body-controller") or controller_locomotion,
                                      binocular=camera_config['head_camera']['binocular'],
@@ -339,7 +361,7 @@ if __name__ == '__main__':
 
         # end-effector
         xr_motion_data_ready = Value('b', False, lock=True)        # [input] whether XR hand/controller motion data has arrived
-        if args.ee in ("inspire_ftp", "inspire_dfx") and args.input_mode == "controller" and not (args.ee == "inspire_dfx" and args.glove_port is not None):
+        if args.ee in ("inspire_ftp", "inspire_dfx") and args.input_mode == "controller" and policy is None and not (args.ee == "inspire_dfx" and args.glove_port is not None):
             raise ValueError(f"{args.ee} does not support controller input mode.")
         elif args.ee == "dex3" and args.input_mode == "controller":
             from teleop.robot_control.robot_hand_unitree import Dex3_Controller_Button_Controller
@@ -385,7 +407,7 @@ if __name__ == '__main__':
             dual_hand_action_array = Array('d', 12, lock = False)  # [output] current left, right hand action(12) data.
             ee_ctrl = Inspire_Controller_DFX(left_hand_pos_array, right_hand_pos_array, dual_hand_data_lock, dual_hand_state_array, dual_hand_action_array, simulation_mode=args.sim, xr_motion_data_ready_in=xr_motion_data_ready,
                                              arm_stop_event=arm_ctrl._stop_event if arm_ctrl is not None and not args.sim else None,
-                                             glove_input=args.glove_port is not None,
+                                             glove_input=args.glove_port is not None or policy is not None,
                                              glove_updated_at_in=glove_updated_at,
                                              glove_finger_valid_in=glove_finger_valid,
                                              glove_authorized_in=glove_authorized,
@@ -457,7 +479,16 @@ if __name__ == '__main__':
                                      rerun_log = not args.headless)
 
         logger_mp.info("----------------------------------------------------------------")
-        logger_mp.info("🟢  Press [r] to start syncing the robot with your movements.")
+        if policy is not None:
+            START = False
+            logger_mp.warning("Press r to start autonomous motion, q to stop.")
+        else:
+            logger_mp.info("🟢  Press [r] to start syncing the robot with your movements.")
+        if args.record_demo:
+            last_demo_frame = None
+            last_demo_change = 0.0
+            recorder.info.update(robot=args.arm, source="real-vrtrix-inspire",
+                                 right_ring_disabled=args.disable_right_ring)
         if args.record:
             logger_mp.info("🟡  Press [s] to START or SAVE recording (toggle cycle).")
         else:
@@ -499,8 +530,14 @@ if __name__ == '__main__':
                     tv_wrapper.render_to_xr(head_img.bgr)
 
         logger_mp.info("---------------------🚀start Tracking🚀-------------------------")
-        if arm_ctrl is not None:
+        if arm_ctrl is not None and policy is None:
             arm_ctrl.speed_gradual_max()
+
+        if policy is not None and START and not STOP:
+            run_policy(policy, args.arm, img_client, head_camera_config["binocular"],
+                       arm_ctrl, ee_ctrl, lambda: STOP or not START, args.policy_seconds,
+                       args.disable_right_ring)
+            STOP = True
 
         head_img = None
         left_wrist_img = None
@@ -621,6 +658,8 @@ if __name__ == '__main__':
                     STOP = True
                     EXIT_REASON = "controller_exit"
 
+            if args.record_demo and RECORD_RUNNING:
+                observation_time = time.monotonic() - recorder._episode_monotonic_start
             # get current robot state data.
             current_lr_arm_q  = arm_ctrl.get_current_dual_arm_q() if arm_ctrl is not None else np.array([])
             current_lr_arm_dq = arm_ctrl.get_current_dual_arm_dq() if arm_ctrl is not None else np.array([])
@@ -662,6 +701,8 @@ if __name__ == '__main__':
                 if not np.isfinite(np.asarray(sol_q, dtype=np.float64)).all() or not np.isfinite(np.asarray(sol_tauff, dtype=np.float64)).all():
                     raise RuntimeError("IK returned a non-finite arm command; stopping teleoperation.")
                 arm_ctrl.ctrl_dual_arm(sol_q, sol_tauff)
+                if args.record_demo and RECORD_RUNNING:
+                    action_time = time.monotonic() - recorder._episode_monotonic_start
             else:
                 sol_q, sol_tauff = np.array([]), np.array([])
             time_ik_end = time.time()
@@ -697,6 +738,8 @@ if __name__ == '__main__':
                         current_body_action = list(controller_velocity(tele_data))
                 elif (args.ee in ("inspire_dfx", "inspire_ftp", "brainco") and hand_tracking_input) or (args.ee == "inspire_dfx" and args.glove_port is not None):
                     with dual_hand_data_lock:
+                        if args.record_demo:
+                            glove_time = ee_ctrl.last_glove_command
                         left_ee_state = dual_hand_state_array[:6]
                         right_ee_state = dual_hand_state_array[-6:]
                         left_hand_action = dual_hand_action_array[:6]
@@ -729,7 +772,7 @@ if __name__ == '__main__':
                     colors = {}
                     depths = {}
                     if camera_config['head_camera']['binocular']:
-                        if head_img is not None:
+                        if head_img is not None and head_img.bgr is not None:
                             colors[f"color_{0}"] = head_img.bgr[:, :camera_config['head_camera']['image_shape'][1]//2]
                             colors[f"color_{1}"] = head_img.bgr[:, camera_config['head_camera']['image_shape'][1]//2:]
                         else:
@@ -745,7 +788,7 @@ if __name__ == '__main__':
                             else:
                                 logger_mp.warning("Right wrist image is None!")
                     else:
-                        if head_img is not None:
+                        if head_img is not None and head_img.bgr is not None:
                             colors[f"color_{0}"] = head_img.bgr
                         else:
                             logger_mp.warning("Head image is None!")
@@ -812,6 +855,19 @@ if __name__ == '__main__':
                     if args.sim:
                         sim_state = sim_state_subscriber.read_data()            
                         recorder.add_item(colors=colors, depths=depths, states=states, actions=actions, sim_state=sim_state)
+                    elif args.record_demo:
+                        from teleop.utils.vrtrix_glove import glove_sample_fresh
+                        image = colors.get("color_0")
+                        if image is not None and not np.array_equal(image, last_demo_frame):
+                            last_demo_change = time.monotonic()
+                            last_demo_frame = image.copy()
+                        valid = (image is not None and time.monotonic() - last_demo_change < .2
+                                 and 0 <= time.monotonic() - glove_time < .2
+                                 and controller_tracking_fresh(tele_data)) and all(
+                            glove_sample_fresh(glove_received_at.get(side)) for side in ("left", "right"))
+                        recorder.add_item(colors={k: v.copy() for k, v in colors.items() if v is not None},
+                                          states=states, actions=actions, tracking_valid=bool(valid),
+                                          observation_timestamp=observation_time, action_timestamp=action_time)
                     else:
                         recorder.add_item(colors=colors, depths=depths, states=states, actions=actions)
 
