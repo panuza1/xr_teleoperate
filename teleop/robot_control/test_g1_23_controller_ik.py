@@ -197,29 +197,21 @@ class G123ControllerIKTest(unittest.TestCase):
         self.assertTrue(self.ik.last_ik_status["left_accepted"])
         self.assertGreater(np.linalg.norm(q[:5]), 0.05)
 
-    def test_stale_left_controller_holds_left_arm_while_right_continues(self):
-        measured = np.zeros(10)
-        right_move = measured.copy()
-        right_move[5:] = [-0.04, 0.03, -0.02, 0.04, -0.02]
-        left_target, right_target = self.fk_targets(right_move)
+    def test_stale_left_controller_holds_both_arms_at_the_last_target(self):
+        last_target = np.linspace(-0.05, 0.05, 10)
         q, tau, _ = resolve_arm_ik_target(
             tracking_ok=False,
-            left_wrist_pose=left_target,
-            right_wrist_pose=right_target,
-            current_lr_arm_q=measured,
+            left_wrist_pose=np.eye(4),
+            right_wrist_pose=np.eye(4),
+            current_lr_arm_q=np.zeros(10),
             current_lr_arm_dq=np.zeros(10),
             arm_ik=self.ik,
-            last_sol_q=None,
+            last_sol_q=last_target,
             tracking_fallback="hold",
             frequency=30.0,
-            left_tracking_ok=False,
-            right_tracking_ok=True,
         )
-        np.testing.assert_allclose(q[:5], measured[:5])
-        np.testing.assert_allclose(tau[:5], 0.0)
-        self.assertFalse(self.ik.last_ik_status["left_accepted"])
-        self.assertTrue(self.ik.last_ik_status["right_accepted"])
-        self.assertGreater(np.linalg.norm(q[5:]), 0.02)
+        np.testing.assert_allclose(q, last_target)
+        np.testing.assert_allclose(tau, 0.0)
 
     def test_official_ik_reports_position_residual_without_rejecting_pose(self):
         zero = np.zeros(10)

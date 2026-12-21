@@ -416,12 +416,12 @@ PYTHONNOUSERSITE=1 python3 -m unittest \
 
 ### Read-only preflight
 
-Run from `xr_teleoperate/teleop` after installing the Python Unitree SDK2
-dependencies. This command creates subscribers only; it never publishes a
+Start from the repository root with the Python Unitree SDK2 dependencies
+installed. This command creates subscribers only; it never publishes a
 command or changes a robot mode. Domain 0 is the real-hardware default.
 
 ```bash
-cd ../xr_teleoperate/teleop
+cd teleop
 python3 tools/check_h1_hardware.py --robot H1 --interface enp3s0 --domain 0
 python3 tools/check_h1_hardware.py --robot H1_2 --interface enp3s0 --domain 0
 ```
@@ -435,7 +435,10 @@ then right arm). H1-2 uses the HG type with 35 DDS slots, 27 active body motors,
 and arm indices 13–26. Inspire uses Go `MotorStates_` / `MotorCmds_`, 12 slots,
 and normalized q values in `[0,1]`; motor IDs 0–5 are right
 `pinky, ring, middle, index, thumb bend, thumb rotation`, IDs 6–11 are left in
-the same order.
+the same order. A body validation failure does not end hand discovery.
+If `rt/inspire/state` is still missing after the discovery window, check that
+the Inspire service is running, can open its serial device, and uses DDS
+domain 0, the robot-facing network interface, and the `inspire` namespace.
 
 ### Inspire DFX service
 
@@ -485,10 +488,23 @@ the correct low-level mode, recovery procedure, clear workspace, secured robot,
 physical emergency stop, power limits, and spotter before using them. The SDK
 examples and this checkout do not establish H1/H1-2 recovery requirements.
 
+For physical H1 arm control, put the robot in Develop mode using the procedure
+for its firmware and confirm the site's recovery procedure. The launcher
+requires a successful motion-service query with an empty active mode. On H1,
+startup and shutdown leave mode selection to the operator. [H1 user manual](https://marketing.unitree.com/article/en/H1/User_Manual.html), [Unitree H1 low-level SDK example](https://github.com/unitreerobotics/unitree_sdk2/blob/main/example/h1/low_level/humanoid.hpp)
+
+Unitree's SDK uses `ReleaseMode()` to deactivate the high-level motion service.
+That can interrupt remote actions that depend on this service. The H1 SDK's
+`Damp()` method returns `None` by design, including on success, because it
+discards the underlying status. A `[ClientStub] send request error` means DDS
+could not send the RPC request. An inactive service can leave the writer
+unmatched. Check the active service and DDS interface before diagnosing a
+remote fault. [H1 locomotion client](https://github.com/unitreerobotics/unitree_sdk2_python/blob/master/unitree_sdk2py/h1/loco/h1_loco_client.py), [SDK DDS writer](https://github.com/unitreerobotics/unitree_sdk2_python/blob/master/unitree_sdk2py/core/channel.py)
+
 Quest arm-only, after the onsite checks above:
 
 ```bash
-cd ../xr_teleoperate/teleop
+cd teleop
 python3 teleop_hand_and_arm.py --arm H1 --input-mode controller --display-mode pass-through --locomotion-input none --network-interface enp3s0 --authorize-hardware-movement --confirm-hardware-mode H1
 ```
 
@@ -500,15 +516,55 @@ publisher is not a physical emergency stop.
 VRTRIX RH56 hand-only (H1 only; H1-2 DFX hardware compatibility is unconfirmed):
 
 ```bash
-cd ../xr_teleoperate/teleop
+cd teleop
 python3 teleop_hand_and_arm.py --arm H1 --hands-only --input-mode controller --display-mode pass-through --ee inspire_dfx --glove-port 5005 --enable-real-glove --locomotion-input none --network-interface enp3s0 --authorize-hardware-movement --confirm-hardware-mode H1
 ```
 
-Combined Quest arm and VRTRIX hand control uses the same command without
-`--hands-only`. No targets are published until `r` starts teleoperation and a
-fresh valid glove packet is received. Glove packets must carry one selected
-hand and five finite normalized bends; inactive-hand targets are held. A stale
-glove packet or stale/lost hand feedback stops glove command publication.
+#### H1 seated upper-body control
+
+Run the read-only H1 preflight first. It reports each out-of-range arm joint,
+including its DDS slot, measured position, and violated limit. The reported
+shoulder-yaw readings of −1.302941 and +1.310390 rad fail preflight and startup.
+Confirm calibration with Unitree and obtain a passing preflight before
+live activation. The software applies the published position limits to both
+measured arm state and commanded targets. [Unitree H1 URDF](https://github.com/unitreerobotics/unitree_ros/blob/master/robots/h1_description/urdf/h1_with_hand.urdf)
+
+Use a physically supported seated H1 already in Unitree Develop mode. The
+seated launcher checks for an inactive motion service when you press `r`.
+Keep the robot in the vendor-approved mode throughout the session.
+
+```bash
+cd teleop
+PYTHONNOUSERSITE=1 python3 teleop_hand_and_arm.py \
+  --arm H1 --h1-seated --input-mode controller --display-mode pass-through \
+  --ee inspire_dfx --glove-port 5005 --enable-real-glove --locomotion-input none \
+  --network-interface enp3s0 --authorize-hardware-movement --confirm-hardware-mode H1
+```
+
+Use the robot-facing interface in place of `enp3s0`. On Windows, configure
+the deployed VRTRIX sender to send per-hand normalized JSON to the Ubuntu
+host on UDP port 5005. When running with a disabled right ring sensor, use
+`--disable-right-ring` with the sender configured to omit the faulty reading.
+Only one receiver can bind the UDP port. Confirm this is the only teleop
+process publishing commands to the robot's DDS domain.
+
+Press `r` with both Quest controllers tracking. The arm publisher starts
+from the latest valid measured pose and controls eight arm joints. Other
+slots use the H1 SDK's position and velocity stop values with zero gains and
+zero torque. Locomotion is disabled. Hand commands require fresh valid glove
+input and hand feedback. The seated session exits on invalid tracking or
+once either Quest controller loses freshness for 0.5 seconds. Arm feedback
+loss also stops publication. After either fault, restore the inputs and
+relaunch before pressing `r` again. Press `q` to stop both publishers without
+homing. Verify the firmware's response to passive lower-body fields, loss of
+commands, and operator recovery during the supported onsite test. The official
+Inspire service may repeat its last command for up to one second after
+publication ends. [Inspire subscription timeout](https://github.com/unitreerobotics/dfx_inspire_service/blob/master/include/dds/Subscription.h)
+
+For non-seated combined control, use the hand-only command without
+`--hands-only`. That path begins arm position hold during initialization.
+Glove packets carry a hand identifier and normalized bends. A fresh hand can
+continue when the other glove is stale.
 
 For recording, add these options to either live command:
 

@@ -164,46 +164,40 @@ class SimStateSubscriber:
 
             logger_mp.info(f"[SimStateSubscriber] Started subscribing to rt/sim_state")
             
-        except Exception as e:
-            logger_mp.error(f"[SimStateSubscriber] Failed to start subscribing: {e}")
-            self.running = False
+        except Exception as exc:
+            self.stop_subscribe()
+            logger_mp.error(f"[SimStateSubscriber] Failed to start subscribing: {exc}")
+        except BaseException:
+            self.stop_subscribe()
+            raise
 
     def _subscribe_sim_state(self):
-        """Subscribe loop thread"""
-        logger_mp.debug(f"[SimStateSubscriber] Subscribe thread started")
-        
         while self.running:
             try:
-                if self.subscriber:
-                    msg = self.subscriber.Read()
-                    if msg:
-                        data = json.loads(msg.data)
-                    else:
-                        logger_mp.warning("[SimStateSubscriber] Received None message")
-                    if self.shared_memory and data:
+                msg = self.subscriber.Read(timeout=0.1)
+                if msg is not None:
+                    data = json.loads(msg.data)
+                    if self.shared_memory is not None and data:
                         self.shared_memory.write_data(data)
-                else:
-                    logger_mp.error("[SimStateSubscriber] Subscriber is not initialized")
-                time.sleep(0.002)
-            except Exception as e:
-                logger_mp.error(f"[SimStateSubscriber] Error in subscribe loop: {e}")
+            except Exception as exc:
+                logger_mp.error(f"[SimStateSubscriber] Error in subscribe loop: {exc}")
                 time.sleep(0.01)
 
     def stop_subscribe(self):
-        """Stop subscribing"""
-        if not self.running:
-            logger_mp.warning(f"[SimStateSubscriber] Already stopped or not running")
-            return
-
         self.running = False
-        # wait for thread to finish
-        if self.subscribe_thread:
+        if self.subscribe_thread is not None and self.subscribe_thread.is_alive():
             self.subscribe_thread.join(timeout=1.0)
+            if self.subscribe_thread.is_alive():
+                raise RuntimeError("[SimStateSubscriber] Reader did not stop.")
+        try:
+            if self.subscriber is not None:
+                subscriber, self.subscriber = self.subscriber, None
+                subscriber.Close()
+        finally:
+            if self.shared_memory is not None:
+                memory, self.shared_memory = self.shared_memory, None
+                memory.cleanup()
 
-        if self.shared_memory:
-            self.shared_memory.cleanup()
-        logger_mp.info(f"[SimStateSubscriber] Subscriber stopped")
-    
     def read_data(self) -> Optional[Dict[str, Any]]:
         """Read data from shared memory
         

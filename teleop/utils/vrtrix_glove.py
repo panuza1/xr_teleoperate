@@ -37,7 +37,7 @@ def parse_glove_packet(packet):
                for value in bends.values()):
             return None
         return hand, bends
-    except (ValueError, TypeError, KeyError, UnicodeDecodeError):
+    except (ValueError, TypeError, KeyError, OverflowError):
         return None
 
 
@@ -71,6 +71,27 @@ def receive_latest_glove_samples(sock, samples=None, updated_at=None):
         samples[hand] = bends
         updated_at[hand] = time.monotonic()
     return samples, updated_at
+
+
+def update_glove_inputs(sock, samples, received_at, hand_arrays, finger_valid, updated_at,
+                        disable_right_ring):
+    latest, latest_times = receive_latest_glove_samples(sock, samples, received_at)
+    with updated_at.get_lock():
+        for index, hand in enumerate(("left", "right")):
+            if latest_times.get(hand) == received_at.get(hand):
+                continue
+            bends = controlled_glove_bends(hand, latest[hand], disable_right_ring)
+            expected = set(FINGER_NAMES)
+            if disable_right_ring and hand == "right":
+                expected.remove("ring")
+            if bends.keys() != expected:
+                continue
+            with hand_arrays[index].get_lock():
+                hand_arrays[index][:] = [bends.get(name, 0.0) for name in FINGER_NAMES]
+            with finger_valid.get_lock():
+                finger_valid[index * 5:index * 5 + 5] = [name in bends for name in FINGER_NAMES]
+            updated_at[index] = latest_times[hand]
+    return latest, latest_times
 
 
 def glove_sample_fresh(updated_at, now=None, timeout=0.5):
@@ -136,6 +157,10 @@ def update_inspire_hand_target(current_target, bends, disabled_fingers=()):
 
 def open_glove_socket(port):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(("0.0.0.0", port))
-    sock.setblocking(False)
-    return sock
+    try:
+        sock.bind(("0.0.0.0", port))
+        sock.setblocking(False)
+        return sock
+    except BaseException:
+        sock.close()
+        raise

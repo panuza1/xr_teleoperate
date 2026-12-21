@@ -87,15 +87,20 @@ class IPC_Server:
         self._data_loop_thread = None
         self._hb_loop_thread = None
 
-        self.ctx = zmq.Context.instance()
-        self.rep_socket = self.ctx.socket(zmq.REP)
-        self.rep_socket.bind("ipc://@xr_teleoperate_data.ipc")
-        logger_mp.info("[IPC_Server] Listening to Data at ipc://@xr_teleoperate_data.ipc")
+        # Own the context so stopping IPC cannot block on image-client sockets.
+        self.ctx = zmq.Context()
+        self.rep_socket = self.pub_socket = None
+        try:
+            self.rep_socket = self.ctx.socket(zmq.REP)
+            self.rep_socket.bind("ipc://@xr_teleoperate_data.ipc")
+            logger_mp.info("[IPC_Server] Listening to Data at ipc://@xr_teleoperate_data.ipc")
 
-        # heartbeat IPC (PUB/SUB)
-        self.pub_socket = self.ctx.socket(zmq.PUB)
-        self.pub_socket.bind("ipc://@xr_teleoperate_hb.ipc")
-        logger_mp.info("[IPC_Server] Publishing HeartBeat at ipc://@xr_teleoperate_hb.ipc")
+            self.pub_socket = self.ctx.socket(zmq.PUB)
+            self.pub_socket.bind("ipc://@xr_teleoperate_hb.ipc")
+            logger_mp.info("[IPC_Server] Publishing HeartBeat at ipc://@xr_teleoperate_hb.ipc")
+        except BaseException:
+            self.stop()
+            raise
 
     def _data_loop(self):
         """

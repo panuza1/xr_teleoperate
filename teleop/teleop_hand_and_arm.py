@@ -24,8 +24,8 @@ from teleimager.image_client import ImageClient
 from teleop.utils.episode_writer import EpisodeWriter
 from teleop.utils.ipc import IPC_Server
 from teleop.utils.motion_switcher import MotionSwitcher, LocoClientWrapper
-from teleop.utils.controller_locomotion import apply_controller_locomotion, controller_locomotion_enabled, controller_tracking_fresh, controller_velocity, fill_duet_wireless_controller
-from teleop.utils.xr_tracking_fallback import resolve_arm_ik_target, xr_tracking_ok
+from teleop.utils.controller_locomotion import CONTROLLER_INPUT_TIMEOUT, apply_controller_locomotion, controller_locomotion_enabled, controller_tracking_fresh, controller_velocity, fill_duet_wireless_controller
+from teleop.utils.xr_tracking_fallback import resolve_arm_ik_target, xr_arm_poses_valid, xr_tracking_ok
 from teleop.utils.unitree_remote_monitor import UnitreeRemoteMonitor
 from sshkeyboard import listen_keyboard, stop_listening
 
@@ -98,9 +98,9 @@ def _restore_g1_mode(motion_switcher, arm, motion_mode, simulation_mode,
     return False
 
 
-def check_control_workers(arm, dfx):
-    if arm is not None and (arm._stop_event.is_set() or not arm.publish_thread.is_alive()
-                            or not arm.subscribe_thread.is_alive()):
+def check_control_workers(arm, dfx, *, require_arm_publisher=True):
+    if arm is not None and (arm._stop_event.is_set() or not arm.subscribe_thread.is_alive()
+                            or (require_arm_publisher and (arm.publish_thread is None or not arm.publish_thread.is_alive()))):
         if dfx is not None:
             dfx._stop_event.set()
         raise RuntimeError("Arm feedback or publisher stopped, ending teleoperation")
@@ -123,6 +123,25 @@ def hardware_authorization_error(arm, simulation_mode, authorized, confirmed_mod
         return "official DFX service documents H1/G1 only; H1-2 hand compatibility is unconfirmed and blocked"
     return None
 
+
+def require_h1_low_level_mode():
+    status, result = MotionSwitcher().msc.CheckMode()
+    if status != 0 or not isinstance(result, dict) or result.get("name") != "":
+        raise RuntimeError(
+            f"H1 requires Develop mode with no active motion service (CheckMode status={status}, result={result})."
+        )
+
+
+def h1_seated_tracking_deadline(tele_data):
+    if not (tele_data.left_controller_data_updated_at > 0.0
+            and tele_data.right_controller_data_updated_at > 0.0
+            and controller_tracking_fresh(tele_data)
+            and xr_arm_poses_valid(tele_data.left_wrist_pose, tele_data.right_wrist_pose)):
+        raise RuntimeError("H1 seated mode requires fresh, valid tracking from both Quest controllers.")
+    return min(tele_data.left_controller_data_updated_at,
+               tele_data.right_controller_data_updated_at) + CONTROLLER_INPUT_TIMEOUT
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     # basic control parameters
@@ -138,6 +157,8 @@ if __name__ == '__main__':
                         help='Ignore right ring measurements and command that finger fully open (use with the sender option).')
     parser.add_argument('--enable-real-glove', action='store_true', help='Explicitly enable live VRTRIX-to-Inspire hand commands.')
     parser.add_argument('--hands-only', action='store_true', help='Disable arm IK and arm command publication; requires VRTRIX Inspire DFX.')
+    parser.add_argument('--h1-seated', action='store_true',
+                        help='Use H1 arms and VRTRIX Inspire hands on a supported seated H1 with locomotion off.')
     # network parameters
     parser.add_argument('--img-server-ip', type=str, default='192.168.123.164', help='IP address of image server, used by teleimager and televuer')
     parser.add_argument('--image-transport', choices=['auto', 'webrtc', 'zmq'], default='auto',
@@ -189,6 +210,11 @@ if __name__ == '__main__':
         parser.error("--enable-real-glove requires --glove-port")
     if args.hands_only and (args.ee != "inspire_dfx" or args.glove_port is None):
         parser.error("--hands-only requires --ee inspire_dfx --glove-port")
+    if args.h1_seated and (args.arm != "H1" or args.glove_port is None
+                           or args.locomotion_input != "none" or args.hands_only
+                           or args.return_arms_home_on_exit):
+        parser.error("--h1-seated requires --arm H1 --glove-port and --locomotion-input none, "
+                     "and cannot be combined with --hands-only or --return-arms-home-on-exit")
     authorization_error = hardware_authorization_error(
         args.arm, args.sim, args.authorize_hardware_movement,
         args.confirm_hardware_mode, inspire_dfx=args.ee == "inspire_dfx",
@@ -211,11 +237,19 @@ if __name__ == '__main__':
     arm_ctrl = ipc_server = listen_keyboard_thread = glove_socket = None
     img_client = tv_wrapper = sim_state_subscriber = recorder = None
     motion_switcher = ee_ctrl = remote_monitor = loco_wrapper = None
-    duet_wireless_publisher = duet_wireless_message = None
+    duet_wireless_publisher = duet_wireless_message = reset_pose_publisher = None
     debug_mode_was_entered = False
     glove_updated_at = Array('d', 2, lock=True) if args.glove_port is not None else None
     glove_finger_valid = Array('b', 10, lock=True) if args.glove_port is not None else None
     glove_authorized = Value('b', False, lock=True) if args.glove_port is not None else None
+
+    def on_control_key(key):
+        on_press(key)
+        if STOP and args.h1_seated:
+            if arm_ctrl is not None:
+                arm_ctrl._stop_event.set()
+            if ee_ctrl is not None:
+                ee_ctrl._stop_event.set()
 
     try:
         # setup dds communication domains id
@@ -240,12 +274,12 @@ if __name__ == '__main__':
 
         # ipc communication mode. client usage: see utils/ipc.py
         if args.ipc:
-            ipc_server = IPC_Server(on_press=on_press,get_state=get_state)
+            ipc_server = IPC_Server(on_press=on_control_key, get_state=get_state)
             ipc_server.start()
         # sshkeyboard communication mode
         else:
             listen_keyboard_thread = threading.Thread(target=listen_keyboard, 
-                                                      kwargs={"on_press": on_press, "until": None, "sequential": False,}, 
+                                                      kwargs={"on_press": on_control_key, "until": None, "sequential": False},
                                                       daemon=True)
             listen_keyboard_thread.start()
 
@@ -300,6 +334,9 @@ if __name__ == '__main__':
         else:
             if args.sim:
                 logger_mp.info("Simulation mode: skip physical robot debug-mode switch.")
+            elif args.arm == "H1":
+                if not args.hands_only and not args.h1_seated:
+                    require_h1_low_level_mode()
             elif not args.hands_only:
                 motion_switcher = MotionSwitcher()
                 status, result = motion_switcher.Enter_Debug_Mode()
@@ -332,7 +369,7 @@ if __name__ == '__main__':
             arm_ctrl = H1_2_ArmController(motion_mode=args.motion, simulation_mode=args.sim)
         elif args.arm == "H1":
             arm_ik = H1_ArmIK(reach_gain=args.arm_reach_gain)
-            arm_ctrl = H1_ArmController(simulation_mode=args.sim)
+            arm_ctrl = H1_ArmController(simulation_mode=args.sim, seated=args.h1_seated)
         elif args.arm == "H2":
             arm_ik = H2_ArmIK()
             arm_ctrl = H2_ArmController(motion_mode=args.motion, simulation_mode=args.sim)
@@ -384,7 +421,7 @@ if __name__ == '__main__':
             dual_hand_state_array = Array('d', 12, lock = False)   # [output] current left, right hand state(12) data.
             dual_hand_action_array = Array('d', 12, lock = False)  # [output] current left, right hand action(12) data.
             ee_ctrl = Inspire_Controller_DFX(left_hand_pos_array, right_hand_pos_array, dual_hand_data_lock, dual_hand_state_array, dual_hand_action_array, simulation_mode=args.sim, xr_motion_data_ready_in=xr_motion_data_ready,
-                                             arm_stop_event=arm_ctrl._stop_event if arm_ctrl is not None and not args.sim else None,
+                                             arm_stop_event=arm_ctrl._stop_event if arm_ctrl is not None and (not args.sim or args.h1_seated) else None,
                                              glove_input=args.glove_port is not None,
                                              glove_updated_at_in=glove_updated_at,
                                              glove_finger_valid_in=glove_finger_valid,
@@ -440,8 +477,8 @@ if __name__ == '__main__':
                 except psutil.AccessDenied:
                     pass
 
-        # simulation mode
-        if args.sim:
+        # The seated session uses simulator scene state only while recording.
+        if args.sim and (not args.h1_seated or args.record):
             reset_pose_publisher = ChannelPublisher("rt/reset_pose/cmd", String_)
             reset_pose_publisher.Init()
             from teleop.utils.sim_state_topic import start_sim_state_subscribe
@@ -468,35 +505,29 @@ if __name__ == '__main__':
         glove_received_at = {}
         READY = True                  # now ready to (1) enter START state
         while not START and not STOP: # wait for start or stop signal.
-            if not args.sim and args.arm in ("G1_23", "G1_29", "H1", "H1_2"):
+            if args.h1_seated:
+                check_control_workers(arm_ctrl, ee_ctrl, require_arm_publisher=False)
+            elif not args.sim and args.arm in ("G1_23", "G1_29", "H1", "H1_2"):
                 check_control_workers(arm_ctrl, ee_ctrl if args.ee == "inspire_dfx" else None)
             if glove_socket is not None:
-                from teleop.utils.vrtrix_glove import (
-                    controlled_glove_bends, receive_latest_glove_samples,
+                from teleop.utils.vrtrix_glove import update_glove_inputs
+                glove_samples, glove_received_at = update_glove_inputs(
+                    glove_socket, glove_samples, glove_received_at,
+                    (left_hand_pos_array, right_hand_pos_array),
+                    glove_finger_valid, glove_updated_at, args.disable_right_ring,
                 )
-                glove_samples, glove_received_at = receive_latest_glove_samples(
-                    glove_socket, glove_samples, glove_received_at
-                )
-                for hand_index, hand in enumerate(("left", "right")):
-                    bends = glove_samples.get(hand)
-                    if bends is None:
-                        continue
-                    bends = controlled_glove_bends(hand, bends, args.disable_right_ring)
-                    target_array = left_hand_pos_array if hand_index == 0 else right_hand_pos_array
-                    with target_array.get_lock():
-                        for finger_index, name in enumerate(("thumb", "index", "middle", "ring", "pinky")):
-                            if name in bends:
-                                target_array[finger_index] = bends[name]
-                    with glove_finger_valid.get_lock():
-                        for finger_index, name in enumerate(("thumb", "index", "middle", "ring", "pinky")):
-                            glove_finger_valid[hand_index * 5 + finger_index] = name in bends
-                    with glove_updated_at.get_lock():
-                        glove_updated_at[hand_index] = glove_received_at[hand]
             time.sleep(0.033)
             if camera_config['head_camera']['enable_zmq'] and xr_need_local_img:
                 head_img = img_client.get_head_frame()
                 if head_img.bgr is not None:
                     tv_wrapper.render_to_xr(head_img.bgr)
+
+        if args.h1_seated and not STOP:
+            if not args.sim:
+                require_h1_low_level_mode()
+            if not STOP:
+                check_control_workers(arm_ctrl, ee_ctrl, require_arm_publisher=False)
+                arm_ctrl.activate_seated(h1_seated_tracking_deadline(tv_wrapper.get_tele_data()))
 
         logger_mp.info("---------------------🚀start Tracking🚀-------------------------")
         if arm_ctrl is not None:
@@ -509,7 +540,7 @@ if __name__ == '__main__':
 
         # main loop. robot start to follow VR user's motion
         while not STOP:
-            if not args.sim and args.arm in ("G1_23", "G1_29", "H1", "H1_2"):
+            if args.h1_seated or (not args.sim and args.arm in ("G1_23", "G1_29", "H1", "H1_2")):
                 check_control_workers(arm_ctrl, ee_ctrl if args.ee == "inspire_dfx" else None)
             start_time = time.time()
             # get image
@@ -541,30 +572,17 @@ if __name__ == '__main__':
 
             # get xr's tele data
             tele_data = tv_wrapper.get_tele_data()
+            if args.h1_seated:
+                tracking_deadline = h1_seated_tracking_deadline(tele_data)
             if glove_socket is not None:
-                from teleop.utils.vrtrix_glove import (
-                    controlled_glove_bends, receive_latest_glove_samples,
+                from teleop.utils.vrtrix_glove import update_glove_inputs
+                glove_samples, glove_received_at = update_glove_inputs(
+                    glove_socket, glove_samples, glove_received_at,
+                    (left_hand_pos_array, right_hand_pos_array),
+                    glove_finger_valid, glove_updated_at, args.disable_right_ring,
                 )
-                glove_samples, glove_received_at = receive_latest_glove_samples(
-                    glove_socket, glove_samples, glove_received_at
-                )
-                for hand_index, hand in enumerate(("left", "right")):
-                    bends = glove_samples.get(hand)
-                    if bends is None:
-                        continue
-                    bends = controlled_glove_bends(hand, bends, args.disable_right_ring)
-                    target_array = left_hand_pos_array if hand_index == 0 else right_hand_pos_array
-                    with target_array.get_lock():
-                        for finger_index, name in enumerate(("thumb", "index", "middle", "ring", "pinky")):
-                            if name in bends:
-                                target_array[finger_index] = bends[name]
-                    with glove_finger_valid.get_lock():
-                        for finger_index, name in enumerate(("thumb", "index", "middle", "ring", "pinky")):
-                            glove_finger_valid[hand_index * 5 + finger_index] = name in bends
-                    with glove_updated_at.get_lock():
-                        glove_updated_at[hand_index] = glove_received_at[hand]
                 with glove_authorized.get_lock():
-                    glove_authorized.value = bool(START)
+                    glove_authorized.value = bool(START and not STOP)
             hand_tracking_valid = True
             if args.ee in ("dex3", "inspire_ftp", "inspire_dfx", "brainco") and hand_tracking_input:
                 left_hand = np.asarray(tele_data.left_hand_pos, dtype=np.float64)
@@ -630,7 +648,8 @@ if __name__ == '__main__':
             if arm_ctrl is not None:
                 sol_q, sol_tauff, last_sol_q = resolve_arm_ik_target(
                 tracking_ok=(
-                    xr_tracking_ok(
+                    True if args.h1_seated
+                    else xr_tracking_ok(
                         tele_data.left_wrist_pose,
                         tele_data.right_wrist_pose,
                         tele_data.body_data_updated_at,
@@ -661,7 +680,10 @@ if __name__ == '__main__':
                 )
                 if not np.isfinite(np.asarray(sol_q, dtype=np.float64)).all() or not np.isfinite(np.asarray(sol_tauff, dtype=np.float64)).all():
                     raise RuntimeError("IK returned a non-finite arm command; stopping teleoperation.")
-                arm_ctrl.ctrl_dual_arm(sol_q, sol_tauff)
+                if args.h1_seated:
+                    arm_ctrl.ctrl_dual_arm(sol_q, sol_tauff, tracking_deadline=tracking_deadline)
+                else:
+                    arm_ctrl.ctrl_dual_arm(sol_q, sol_tauff)
             else:
                 sol_q, sol_tauff = np.array([]), np.array([])
             time_ik_end = time.time()
@@ -830,6 +852,9 @@ if __name__ == '__main__':
         logger_mp.error(traceback.format_exc())
     finally:
         STOP = True
+        seated = getattr(args, "h1_seated", False)
+        if seated and arm_ctrl is not None:
+            arm_ctrl._stop_event.set()
         if ee_ctrl is not None and getattr(args, "ee", None) == "inspire_dfx":
             ee_ctrl._stop_event.set()
         if duet_wireless_publisher is not None:
@@ -850,7 +875,7 @@ if __name__ == '__main__':
 
         arm_stopped = arm_ctrl is None
         try:
-            if arm_ctrl is not None:
+            if arm_ctrl is not None and not seated:
                 return_home = (
                     args.return_arms_home_on_exit
                     and EXIT_REASON in ("keyboard_quit", "controller_exit")
@@ -886,7 +911,7 @@ if __name__ == '__main__':
 
         if locals().get("glove_socket") is not None:
             try:
-                locals()["glove_socket"].close()
+                glove_socket.close()
             except Exception as e:
                 logger_mp.error(f"Failed to close VRTRIX glove socket: {e}")
 
@@ -936,6 +961,12 @@ if __name__ == '__main__':
                 remote_monitor.close()
         except Exception as e:
             logger_mp.error(f"Failed to close Unitree remote monitor: {e}")
+
+        try:
+            if locals().get("reset_pose_publisher") is not None:
+                reset_pose_publisher.Close()
+        except Exception as e:
+            logger_mp.error(f"Failed to close sim reset publisher: {e}")
 
         try:
             if sim_state_subscriber is not None:

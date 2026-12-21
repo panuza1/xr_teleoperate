@@ -1,6 +1,7 @@
 """Numerical regression for shoulder-relative H1/H1-2 arm reach gain."""
 import os
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
@@ -63,6 +64,25 @@ class H1ArmReachGainTest(unittest.TestCase):
                 ))
             self.assertTrue(all(a < b for a, b in zip(reaches, reaches[1:])),
                             (type(solver).__name__, reaches))
+
+    def test_h1_ik_keeps_commanded_limits_and_drops_failed_iterations(self):
+        ik = H1_ArmIK()
+        model = ik.reduced_robot.model
+        from teleop.robot_control.h1_joint_limits import H1_ARM_POSITION_LIMITS
+        np.testing.assert_array_equal(np.column_stack((model.lowerPositionLimit, model.upperPositionLimit)),
+                                      H1_ARM_POSITION_LIMITS)
+        left, right = self.wrist_targets()
+        measured = np.zeros(8)
+        with patch.object(ik.opti, "solve", side_effect=RuntimeError("failed iteration")):
+            q, tau = ik.solve_ik(left, right, measured)
+        np.testing.assert_array_equal(q, measured)
+        np.testing.assert_array_equal(tau, measured)
+        self.assertFalse(ik.smooth_filter._data_queue)
+        with patch.object(ik.opti, "solve"), \
+             patch.object(ik.opti, "value", return_value=model.upperPositionLimit + 1e-8):
+            q, tau = ik.solve_ik(left, right, measured)
+        np.testing.assert_array_equal(q, model.upperPositionLimit)
+        self.assertTrue(np.isfinite(tau).all())
 
     def test_invalid_gains_are_rejected_for_both_variants(self):
         for solver_type in (H1_ArmIK, H1_2_ArmIK):

@@ -44,25 +44,31 @@ class Inspire_Controller_DFX:
         self.left_hand_state_array  = Array('d', Inspire_Num_Motors, lock=True)
         self.right_hand_state_array = Array('d', Inspire_Num_Motors, lock=True)
 
-        # initialize handcmd publisher and handstate subscriber
-        self.HandCmb_publisher = ChannelPublisher(kTopicInspireDFXCommand, MotorCmds_)
-        self.HandCmb_publisher.Init()
+        self.HandCmb_publisher = self.HandState_subscriber = None
+        try:
+            # initialize handcmd publisher and handstate subscriber
+            self.HandCmb_publisher = ChannelPublisher(kTopicInspireDFXCommand, MotorCmds_)
+            self.HandCmb_publisher.Init()
 
-        self.HandState_subscriber = ChannelSubscriber(kTopicInspireDFXState, MotorStates_)
-        self.HandState_subscriber.Init(self._on_hand_state, 10)
+            self.HandState_subscriber = ChannelSubscriber(kTopicInspireDFXState, MotorStates_)
+            self.HandState_subscriber.Init(self._on_hand_state, 10)
 
-        self._wait_for_hand_state()
+            self._wait_for_hand_state()
 
-        # Keep the DDS writer and its write loop in the process that created it.
-        worker = threading.Thread
-        self.hand_control_worker = worker(target=self.control_process, args=(left_hand_array, right_hand_array,  self.left_hand_state_array, self.right_hand_state_array,
-                                                                          dual_hand_data_lock, dual_hand_state_array, dual_hand_action_array, xr_motion_data_ready_in, self._stop_event,
-                                                                          glove_input, glove_hand_in, glove_updated_at_in, glove_authorized_in,
-                                                                          glove_finger_valid_in, disable_right_ring))
-        self.hand_control_worker.daemon = True
-        self.hand_control_worker.start()
+            # Keep the DDS writer and its write loop in the process that created it.
+            worker = threading.Thread
+            self.hand_control_worker = worker(target=self.control_process, args=(left_hand_array, right_hand_array,  self.left_hand_state_array, self.right_hand_state_array,
+                                                                              dual_hand_data_lock, dual_hand_state_array, dual_hand_action_array, xr_motion_data_ready_in, self._stop_event,
+                                                                              glove_input, glove_hand_in, glove_updated_at_in, glove_authorized_in,
+                                                                              glove_finger_valid_in, disable_right_ring))
+            self.hand_control_worker.daemon = True
+            self.hand_control_worker.start()
 
-        logger_mp.info("Initialize Inspire_Controller_DFX OK!")
+            logger_mp.info("Initialize Inspire_Controller_DFX OK!")
+
+        except BaseException:
+            self.stop()
+            raise
 
     def _on_hand_state(self, hand_msg):
         if len(hand_msg.states) != 12:
@@ -73,11 +79,9 @@ class Inspire_Controller_DFX:
         if not np.isfinite(values).all() or np.any(values < 0.0) or np.any(values > 1.0):
             logger_mp.error("[Inspire_Controller_DFX] Invalid normalized state; ignoring sample.")
             return
-        for idx, id in enumerate(Inspire_Left_Hand_JointIndex):
-            self.left_hand_state_array[idx] = values[id]
-        for idx, id in enumerate(Inspire_Right_Hand_JointIndex):
-            self.right_hand_state_array[idx] = values[id]
         with self._state_lock:
+            self.left_hand_state_array[:] = values[6:]
+            self.right_hand_state_array[:] = values[:6]
             self._state_updated_at = time.monotonic()
             self._state_lost = lost
         self._state_ready.set()
@@ -112,8 +116,9 @@ class Inspire_Controller_DFX:
             self._stop_event.set()
             return
         if not self._stop_event.is_set():
-            self.HandCmb_publisher.Write(self.hand_msg)
-        # logger_mp.debug("hand ctrl publish ok.")
+            if self.HandCmb_publisher.Write(self.hand_msg) is False:
+                self._stop_event.set()
+                logger_mp.error("[Inspire_Controller_DFX] DDS write failed; stopping hand publication.")
     
     def control_process(self, left_hand_array, right_hand_array, left_hand_state_array, right_hand_state_array,
                               dual_hand_data_lock = None, dual_hand_state_array = None, dual_hand_action_array = None, xr_motion_data_ready_in = None,
@@ -122,8 +127,9 @@ class Inspire_Controller_DFX:
                               glove_finger_valid_in = None, disable_right_ring = False):
 
         if glove_input:
-            left_q_target = np.asarray(left_hand_state_array[:], dtype=np.float64)
-            right_q_target = np.asarray(right_hand_state_array[:], dtype=np.float64)
+            with self._state_lock:
+                left_q_target = np.asarray(left_hand_state_array[:], dtype=np.float64)
+                right_q_target = np.asarray(right_hand_state_array[:], dtype=np.float64)
             if (left_q_target.shape != (Inspire_Num_Motors,)
                     or right_q_target.shape != (Inspire_Num_Motors,)
                     or not np.isfinite(left_q_target).all()
@@ -151,9 +157,13 @@ class Inspire_Controller_DFX:
         try:
             while stop_event is None or not stop_event.is_set():
                 start_time = time.time()
+                if stop_event is not None and getattr(self, "arm_stop_event", None) is not None and self.arm_stop_event.is_set():
+                    stop_event.set()
+                    break
                 with self._state_lock:
                     state_age = time.monotonic() - self._state_updated_at
                     state_lost = self._state_lost
+                    state_data = np.concatenate((left_hand_state_array[:], right_hand_state_array[:]))
                 if not 0.0 <= state_age < 0.5 or state_lost is None or any(state_lost):
                     logger_mp.error("[Inspire_Controller_DFX] Hand feedback stale/lost; stopping hand publication.")
                     if stop_event is not None:
@@ -163,36 +173,29 @@ class Inspire_Controller_DFX:
                     authorized = bool(glove_authorized_in.value) if glove_authorized_in is not None else False
                     if glove_finger_valid_in is not None and glove_updated_at_in is not None and len(glove_updated_at_in) == 2:
                         from teleop.utils.vrtrix_glove import (
-                            glove_sample_fresh, update_inspire_hand_target,
+                            FINGER_NAMES, glove_sample_fresh, update_inspire_hand_target,
                         )
                         with glove_updated_at_in.get_lock():
-                            hand_times = tuple(float(value) for value in glove_updated_at_in[:])
-                        hand_fresh = tuple(glove_sample_fresh(value) for value in hand_times)
+                            hand_fresh = tuple(glove_sample_fresh(value) for value in glove_updated_at_in[:])
+                            valid_fingers = tuple(bool(value) for value in glove_finger_valid_in[:])
+                            hand_values = (tuple(left_hand_array[:]), tuple(right_hand_array[:]))
                         if not authorized or not any(hand_fresh):
                             if stop_event is None:
                                 time.sleep(1.0 / self.fps)
                             else:
                                 stop_event.wait(1.0 / self.fps)
                             continue
-                        with glove_finger_valid_in.get_lock():
-                            valid_fingers = tuple(bool(value) for value in glove_finger_valid_in[:])
-                        for hand_index, (fresh, source, target) in enumerate((
-                            (hand_fresh[0], left_hand_array, left_q_target),
-                            (hand_fresh[1], right_hand_array, right_q_target),
-                        )):
-                            if not fresh:
+                        for hand_index, target in enumerate((left_q_target, right_q_target)):
+                            if not hand_fresh[hand_index]:
                                 continue
-                            with source.get_lock():
-                                values = tuple(float(value) for value in source[:])
                             first = hand_index * 5
                             bends = {
-                                name: values[index]
-                                for index, name in enumerate(("thumb", "index", "middle", "ring", "pinky"))
+                                name: value
+                                for index, (name, value) in enumerate(zip(FINGER_NAMES, hand_values[hand_index]))
                                 if valid_fingers[first + index]
                             }
                             disabled = {"ring"} if hand_index == 1 and disable_right_ring else set()
                             if len(bends) != 5 and not disabled:
-                                # Preserve all non-disabled targets for a partial frame.
                                 continue
                             next_target = update_inspire_hand_target(target, bends, disabled)
                             if not getattr(self, "simulation_mode", True):
@@ -200,7 +203,6 @@ class Inspire_Controller_DFX:
                                 next_target[5] = target[5]
                             target[:] = next_target
                         action_data = np.concatenate((left_q_target, right_q_target))
-                        state_data = np.concatenate((np.array(left_hand_state_array[:]), np.array(right_hand_state_array[:])))
                         if dual_hand_state_array is not None and dual_hand_action_array is not None and dual_hand_data_lock is not None:
                             with dual_hand_data_lock:
                                 dual_hand_state_array[:] = state_data
@@ -234,7 +236,6 @@ class Inspire_Controller_DFX:
                     )
                     # Keep an inactive hand at its established target.
                     action_data = np.concatenate((left_q_target, right_q_target))
-                    state_data = np.concatenate((np.array(left_hand_state_array[:]), np.array(right_hand_state_array[:])))
                     if dual_hand_state_array is not None and dual_hand_action_array is not None and dual_hand_data_lock is not None:
                         with dual_hand_data_lock:
                             dual_hand_state_array[:] = state_data
@@ -265,7 +266,6 @@ class Inspire_Controller_DFX:
                     continue
 
                 # Read left and right q_state from shared arrays
-                state_data = np.concatenate((np.array(left_hand_state_array[:]), np.array(right_hand_state_array[:])))
 
                 if xr_motion_data_ready:
                     ref_left_value = left_hand_data[self.hand_retargeting.left_indices[1,:]] - left_hand_data[self.hand_retargeting.left_indices[0,:]]
@@ -324,6 +324,16 @@ class Inspire_Controller_DFX:
         stopped = worker is None or not worker.is_alive()
         if not stopped:
             logger_mp.error(f"[Inspire_Controller_DFX] worker did not stop within {timeout}s.")
+            return False
+        for name in ("HandCmb_publisher", "HandState_subscriber"):
+            endpoint = getattr(self, name, None)
+            if endpoint is not None:
+                setattr(self, name, None)
+                try:
+                    endpoint.Close()
+                except Exception as exc:
+                    logger_mp.error(f"[Inspire_Controller_DFX] Failed to close {name}: {exc}")
+                    stopped = False
         return stopped
 
     close = stop

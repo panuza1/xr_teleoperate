@@ -4,6 +4,8 @@ import socket
 import time
 import unittest
 from pathlib import Path
+from multiprocessing import Array
+from unittest.mock import Mock, patch
 
 from teleop.utils.vrtrix_glove import (
     glove_sample_fresh,
@@ -16,6 +18,7 @@ from teleop.utils.vrtrix_glove import (
     receive_latest_glove_samples,
     controlled_glove_bends,
     update_inspire_hand_target,
+    update_glove_inputs,
 )
 
 
@@ -39,7 +42,8 @@ class VrtrixGloveTest(unittest.TestCase):
 
     def test_rejects_invalid_packets(self):
         for packet in (b"not json", self.packet(hand="both"), self.packet(index=1.01),
-                       self.packet(pinky=float("nan")), self.packet(timestamp=True)):
+                       self.packet(pinky=float("nan")), self.packet(timestamp=True),
+                       self.packet(timestamp=10 ** 400), self.packet(index=10 ** 400)):
             self.assertIsNone(parse_glove_packet(packet))
 
     def test_right_ring_can_be_omitted_without_rejecting_the_frame(self):
@@ -69,6 +73,49 @@ class VrtrixGloveTest(unittest.TestCase):
                          {"thumb", "index", "middle", "pinky"})
         self.assertEqual(controlled_glove_bends("left", full, True), full)
         self.assertEqual(controlled_glove_bends("right", full), full)
+
+    def test_duplicate_bind_is_rejected_and_port_can_be_reused(self):
+        receiver = open_glove_socket(0)
+        port = receiver.getsockname()[1]
+        with receiver, self.assertRaises(OSError):
+            open_glove_socket(port)
+        with open_glove_socket(port) as restarted:
+            self.assertEqual(restarted.getsockname()[1], port)
+
+    def test_bind_and_nonblocking_setup_failures_close_the_new_socket(self):
+        for operation in ("bind", "setblocking"):
+            with self.subTest(operation=operation):
+                sock = Mock()
+                getattr(sock, operation).side_effect = OSError("UDP setup failed")
+                with patch("teleop.utils.vrtrix_glove.socket.socket", return_value=sock), \
+                     self.assertRaisesRegex(OSError, "UDP setup failed"):
+                    open_glove_socket(5005)
+                sock.close.assert_called_once()
+
+    def test_only_supported_finger_samples_refresh_command_input(self):
+        hand_arrays = (Array("d", 5), Array("d", 5))
+        fingers = Array("b", 10)
+        timestamps = Array("d", 2)
+        source = Mock()
+        source.recvfrom.side_effect = [
+            (self.packet(), None),
+            (b'{"hand":"right","timestamp":1,"disabled_fingers":["ring"],'
+             b'"thumb":0.1,"index":0.2,"middle":0.3,"pinky":0.4}', None),
+            BlockingIOError,
+        ]
+        samples, clocks = update_glove_inputs(source, {}, {}, hand_arrays, fingers, timestamps, True)
+        self.assertEqual(timestamps[:], [clocks["left"], clocks["right"]])
+        self.assertEqual(fingers[:], [1] * 8 + [0, 1])
+        self.assertEqual(hand_arrays[1][:], [0.1, 0.2, 0.3, 0.0, 0.4])
+        source.recvfrom.side_effect = [
+            (b'{"hand":"right","timestamp":2,"disabled_fingers":["ring","index"],'
+             b'"thumb":0.9,"middle":0.4,"pinky":0.5}', None),
+            BlockingIOError,
+        ]
+        _, latest = update_glove_inputs(source, samples, clocks, hand_arrays, fingers, timestamps, True)
+        self.assertGreater(latest["right"], clocks["right"])
+        self.assertEqual(timestamps[1], clocks["right"])
+        self.assertEqual(hand_arrays[1][:], [0.1, 0.2, 0.3, 0.0, 0.4])
 
     def test_udp_receiver_keeps_independent_hand_samples_and_freshness(self):
         receiver = open_glove_socket(0)

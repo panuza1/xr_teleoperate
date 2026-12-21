@@ -2,9 +2,18 @@
 """Read-only DDS preflight for Unitree G1/H1/H1-2 and Inspire DFX."""
 
 import argparse
+from contextlib import ExitStack
 import math
 import threading
 import time
+
+# Keep the documented direct invocation from teleop/ working.
+if not __package__:
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from teleop.robot_control.h1_joint_limits import H1_JointArmIndex, h1_measured_arm_limit_error
 
 
 CONFIG = {
@@ -13,7 +22,7 @@ CONFIG = {
     "G1_29": {"state_type": "hg", "slots": 35, "active": 29,
               "arms": tuple(range(15, 29))},
     "H1": {"state_type": "go", "slots": 20, "active": 20,
-           "arms": (16, 17, 18, 19, 12, 13, 14, 15)},
+           "arms": tuple(int(joint) for joint in H1_JointArmIndex)},
     "H1_2": {"state_type": "hg", "slots": 35, "active": 27,
              "arms": tuple(range(13, 27))},
 }
@@ -52,6 +61,10 @@ class StateMonitor:
             indices = CONFIG[self.robot]["arms"]
             if max(indices) >= len(motors):
                 raise ValueError("arm joint index is outside motor array")
+            if self.robot == "H1":
+                error = h1_measured_arm_limit_error([q[index] for index in indices])
+                if error:
+                    raise ValueError(error)
             with self.lock:
                 self.body = (q, dq)
                 self.body_times.append(now)
@@ -99,36 +112,32 @@ def run_preflight(robot, interface=None, domain=0, timeout=8.0, sample_seconds=2
     monitor = StateMonitor(robot)
     ChannelFactoryInitialize(domain, networkInterface=interface)
     body_type = GoState if CONFIG[robot]["state_type"] == "go" else HgState
-    body_sub = ChannelSubscriber("rt/lowstate", body_type)
-    hand_sub = ChannelSubscriber("rt/inspire/state", MotorStates_)
-    body_sub.Init(monitor.on_body, 10)
-    hand_sub.Init(monitor.on_hand, 10)
+    with ExitStack() as resources:
+        body_sub = ChannelSubscriber("rt/lowstate", body_type)
+        resources.callback(body_sub.Close)
+        body_sub.Init(monitor.on_body, 10)
+        hand_sub = ChannelSubscriber("rt/inspire/state", MotorStates_)
+        resources.callback(hand_sub.Close)
+        hand_sub.Init(monitor.on_hand, 10)
 
-    deadline = time.monotonic() + timeout
-    ready = False
-    invalid = False
-    while time.monotonic() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with monitor.lock:
+                if monitor.body_times and monitor.hand_times:
+                    break
+            time.sleep(0.02)
+        sample_deadline = time.monotonic() + sample_seconds
+        while time.monotonic() < sample_deadline:
+            time.sleep(max(0.0, min(0.02, sample_deadline - time.monotonic())))
+
         with monitor.lock:
-            ready = monitor.body is not None and monitor.hand is not None
-            invalid = monitor.body_error is not None or monitor.hand_error is not None
-        if ready or invalid:
-            break
-        time.sleep(0.02)
-    if not ready:
-        return False, [f"body: {monitor.body_error or 'no rt/lowstate received'}",
-                       f"hand: {monitor.hand_error or 'no rt/inspire/state received'}"]
-
-    sample_deadline = time.monotonic() + sample_seconds
-    while time.monotonic() < sample_deadline:
-        time.sleep(max(0.0, min(0.02, sample_deadline - time.monotonic())))
-    now = time.monotonic()
-    with monitor.lock:
-        body_times = list(monitor.body_times)
-        hand_times = list(monitor.hand_times)
-        body_error, hand_error = monitor.body_error, monitor.hand_error
-        body_age = now - body_times[-1] if body_times else math.inf
-        hand_age = now - hand_times[-1] if hand_times else math.inf
-        max_lost = monitor.max_lost
+            now = time.monotonic()
+            body_times = list(monitor.body_times)
+            hand_times = list(monitor.hand_times)
+            body_error, hand_error = monitor.body_error, monitor.hand_error
+            body_age = now - body_times[-1] if body_times else math.inf
+            hand_age = now - hand_times[-1] if hand_times else math.inf
+            max_lost = monitor.max_lost
     details = [
         f"body slots: {CONFIG[robot]['slots']} DDS / {CONFIG[robot]['active']} active; arm indices: {CONFIG[robot]['arms']}",
         f"hand slots: 12; normalized command/state range: [0,1]; right-first motor order",
@@ -138,6 +147,10 @@ def run_preflight(robot, interface=None, domain=0, timeout=8.0, sample_seconds=2
     ]
     passed = not body_error and not hand_error and body_age <= max_age and hand_age <= max_age
     passed = passed and _rate(body_times) >= min_hz and _rate(hand_times) >= min_hz and max_lost == 0
+    if not body_times:
+        details.append("body: no rt/lowstate received")
+    if not hand_times:
+        details.append("hand: no rt/inspire/state received")
     if body_error:
         details.append(f"body validation: {body_error}")
     if hand_error:

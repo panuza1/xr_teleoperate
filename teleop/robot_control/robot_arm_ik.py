@@ -1200,7 +1200,8 @@ class H1_ArmIK:
             # IPOPT solver options
             'ipopt.sb': 'yes',    # disable Ipopt's license message
             'ipopt.print_level': 0,
-            'ipopt.max_iter': 30, 
+            'ipopt.max_iter': 30,
+            'ipopt.bound_relax_factor': 0.0,
             'ipopt.tol': 1e-4,
             'ipopt.acceptable_tol': 5e-4,
             'ipopt.acceptable_iter': 5,
@@ -1310,50 +1311,35 @@ class H1_ArmIK:
         self.opti.set_value(self.var_q_last, self.init_data) # for smooth
 
         try:
-            sol = self.opti.solve()
-            # sol = self.opti.solve_limited()
+            self.opti.solve()
 
+            model = self.reduced_robot.model
             sol_q = self.opti.value(self.var_q)
+            if not np.isfinite(sol_q).all():
+                raise ValueError("H1 IK returned a non-finite solution")
+            # Keep finite solver round-off inside the commanded URDF limits.
+            sol_q = np.clip(sol_q, model.lowerPositionLimit, model.upperPositionLimit)
             self.smooth_filter.add_data(sol_q)
-            sol_q = self.smooth_filter.filtered_data
+            sol_q = np.clip(self.smooth_filter.filtered_data,
+                            model.lowerPositionLimit, model.upperPositionLimit)
 
             if current_lr_arm_motor_dq is not None:
                 v = current_lr_arm_motor_dq * 0.0
             else:
                 v = (sol_q - self.init_data) * 0.0
 
-            self.init_data = sol_q
-
             sol_tauff = pin.rnea(self.reduced_robot.model, self.reduced_robot.data, sol_q, v, np.zeros(self.reduced_robot.model.nv))
 
             if self.Visualization:
                 self.vis.display(sol_q)  # for visualization
 
+            self.init_data = sol_q
             return sol_q, sol_tauff
         
-        except Exception as e:
-            logger_mp.error(f"ERROR in convergence, plotting debug info.{e}")
+        except Exception as exc:
+            logger_mp.error(f"[H1_ArmIK] IK failed, holding the current arm target: {exc}")
+            return self.init_data.copy(), np.zeros(self.reduced_robot.model.nv)
 
-            sol_q = self.opti.debug.value(self.var_q)
-            self.smooth_filter.add_data(sol_q)
-            sol_q = self.smooth_filter.filtered_data
-
-            if current_lr_arm_motor_dq is not None:
-                v = current_lr_arm_motor_dq * 0.0
-            else:
-                v = (sol_q - self.init_data) * 0.0
-
-            self.init_data = sol_q
-
-            sol_tauff = pin.rnea(self.reduced_robot.model, self.reduced_robot.data, sol_q, v, np.zeros(self.reduced_robot.model.nv))
-
-            logger_mp.error(f"sol_q:{sol_q} \nmotorstate: \n{current_lr_arm_motor_q} \nleft_pose: \n{left_wrist} \nright_pose: \n{right_wrist}")
-            if self.Visualization:
-                self.vis.display(sol_q)  # for visualization
-
-            # return sol_q, sol_tauff
-            return current_lr_arm_motor_q, np.zeros(self.reduced_robot.model.nv)
-        
 class H2_ArmIK:
     def __init__(self, Unit_Test=False, Visualization=False):
         np.set_printoptions(precision=5, suppress=True, linewidth=200)

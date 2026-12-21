@@ -6,7 +6,7 @@ import time
 import unittest
 from multiprocessing import Array, Event
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -29,7 +29,7 @@ with patch.dict(sys.modules, _stubs):
 
 class _Endpoint:
     def __init__(self, *_args):
-        pass
+        self.Close = Mock()
 
     def Init(self, *_args):
         pass
@@ -98,11 +98,40 @@ class InspireSimulationWorkerTest(unittest.TestCase):
     def test_worker_stop_is_bounded_and_idempotent(self):
         controller = self.make_controller(False)
         worker = _Thread.instances[0]
+        publisher = controller.HandCmb_publisher
+        subscriber = controller.HandState_subscriber
         self.assertTrue(controller.stop())
         self.assertFalse(worker.is_alive())
         self.assertEqual(worker.join_calls, 1)
         self.assertTrue(controller.stop())
         self.assertEqual(worker.join_calls, 1)
+
+        publisher.Close.assert_called_once()
+        subscriber.Close.assert_called_once()
+
+    def test_hand_feedback_startup_failure_closes_both_dds_endpoints(self):
+        publisher = Mock()
+        subscriber = Mock()
+        with patch.object(robot_hand_inspire, "ChannelPublisher", return_value=publisher), \
+             patch.object(robot_hand_inspire, "ChannelSubscriber", return_value=subscriber), \
+             patch.object(robot_hand_inspire.Inspire_Controller_DFX, "_wait_for_hand_state",
+                          side_effect=RuntimeError("feedback timed out")), \
+             self.assertRaisesRegex(RuntimeError, "feedback timed out"):
+            robot_hand_inspire.Inspire_Controller_DFX(object(), object(), glove_input=True)
+        publisher.Write.assert_not_called()
+        publisher.Close.assert_called_once()
+        subscriber.Close.assert_called_once()
+
+    def test_dual_hand_write_uses_right_first_and_failed_write_stops_worker(self):
+        controller = self.make_controller(False)
+        self.addCleanup(controller.stop)
+        controller.hand_msg = types.SimpleNamespace(cmds=[types.SimpleNamespace(q=None) for _ in range(12)])
+        controller.HandCmb_publisher.Write = Mock(return_value=False)
+        left, right = list(np.arange(6) / 12), list(np.arange(6, 12) / 12)
+        controller.ctrl_dual_hand(left, right)
+        self.assertEqual([motor.q for motor in controller.hand_msg.cmds], right + left)
+        controller.HandCmb_publisher.Write.assert_called_once_with(controller.hand_msg)
+        self.assertTrue(controller._stop_event.is_set())
 
     def test_inspire_topics_and_right_first_wire_order_are_unchanged(self):
         self.assertEqual(robot_hand_inspire.kTopicInspireDFXCommand, "rt/inspire/cmd")

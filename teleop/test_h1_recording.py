@@ -4,9 +4,37 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 from teleop.utils.episode_writer import EpisodeWriter
 
 class H1RecordingTest(unittest.TestCase):
+    def test_sim_state_dds_read_is_bounded_and_cleanup_is_idempotent(self):
+        from teleop.utils import sim_state_topic
+        subscriber, memory = Mock(), Mock()
+        subscriber.Read.side_effect = lambda timeout: time.sleep(timeout)
+        with patch.object(sim_state_topic, "ChannelSubscriber", return_value=subscriber), \
+             patch.object(sim_state_topic, "SharedMemoryManager", return_value=memory):
+            sim_state = sim_state_topic.start_sim_state_subscribe()
+            self.addCleanup(sim_state.stop_subscribe)
+            sim_state.stop_subscribe()
+        self.assertFalse(sim_state.subscribe_thread.is_alive())
+        subscriber.Read.assert_called_with(timeout=0.1)
+        memory.write_data.assert_not_called()
+        sim_state.stop_subscribe()
+        subscriber.Close.assert_called_once()
+        memory.cleanup.assert_called_once()
+
+    def test_sim_state_partial_init_releases_dds_and_shared_memory(self):
+        from teleop.utils import sim_state_topic
+        subscriber, memory = Mock(), Mock()
+        subscriber.Init.side_effect = RuntimeError("DDS init failed")
+        with patch.object(sim_state_topic, "ChannelSubscriber", return_value=subscriber), \
+             patch.object(sim_state_topic, "SharedMemoryManager", return_value=memory):
+            sim_state = sim_state_topic.start_sim_state_subscribe()
+        self.assertFalse(sim_state.is_running())
+        subscriber.Close.assert_called_once()
+        memory.cleanup.assert_called_once()
+
     def test_saved_episode_dimensions_for_h1_and_h1_2(self):
         for robot, dof in (("H1", 4), ("H1_2", 7)):
             with self.subTest(robot=robot), tempfile.TemporaryDirectory() as directory:

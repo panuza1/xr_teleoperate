@@ -11,6 +11,11 @@ from unitree_sdk2py.utils.crc import CRC
 from unitree_sdk2py.idl.unitree_go.msg.dds_ import ( LowCmd_  as go_LowCmd, LowState_ as go_LowState)  # idl for h1
 from unitree_sdk2py.idl.default import unitree_go_msg_dds__LowCmd_
 
+if __name__ == "__main__" and not __package__:
+    from h1_joint_limits import H1_ARM_POSITION_LIMITS, H1_JointArmIndex, h1_measured_arm_limit_error
+else:
+    from teleop.robot_control.h1_joint_limits import H1_ARM_POSITION_LIMITS, H1_JointArmIndex, h1_measured_arm_limit_error
+
 import logging_mp
 logger_mp = logging_mp.getLogger(__name__)
 
@@ -1131,15 +1136,19 @@ class H1_2_JointIndex(IntEnum):
     kNotUsedJoint7 = 34
 
 class H1_ArmController(_ArmControllerLifecycle):
-    expected_body_motors = 20
-    ARM_POSITION_LIMITS = np.array([
-        [-2.87, 2.87], [-0.34, 3.11], [-1.3, 4.45], [-1.25, 2.61],
-        [-2.87, 2.87], [-3.11, 0.34], [-4.45, 1.3], [-1.25, 2.61],
-    ], dtype=np.float64)
+    expected_body_motors = H1_Num_Motors
+    ARM_POSITION_LIMITS = np.array(H1_ARM_POSITION_LIMITS, dtype=np.float64)
     ARM_VELOCITY_LIMITS = np.array([9, 9, 20, 20] * 2, dtype=np.float64)
-    def __init__(self, simulation_mode = False):
+    # Unitree SDK2 Python's H1 InitLowCmd uses these with zero gains and torque.
+    POS_STOP_F = 2.146e9
+    VEL_STOP_F = 16000.0
+
+    def __init__(self, simulation_mode=False, *, seated=False):
         self._init_lifecycle()
         self.simulation_mode = simulation_mode
+        self.seated = seated
+        self._tracking_deadline = 0.0
+        self._feedback_error = None
         
         logger_mp.info("Initialize H1_ArmController...")
         self.q_target = np.zeros(8)
@@ -1158,11 +1167,17 @@ class H1_ArmController(_ArmControllerLifecycle):
         self._gradual_start_time = None
         self._gradual_time = None
 
-        self.lowcmd_publisher = ChannelPublisher(kTopicLowCommand_Debug, go_LowCmd)
-        self.lowcmd_publisher.Init()
+        self.lowcmd_publisher = self.lowstate_subscriber = None
+        try:
+            self._init_controller()
+        except BaseException:
+            self.stop()
+            raise
+
+    def _init_controller(self):
+        self.lowstate_buffer = DataBuffer()
         self.lowstate_subscriber = ChannelSubscriber(kTopicLowState, go_LowState)
         self.lowstate_subscriber.Init()
-        self.lowstate_buffer = DataBuffer()
 
         # initialize subscribe thread
         self.subscribe_thread = threading.Thread(target=self._subscribe_motor_state)
@@ -1171,13 +1186,14 @@ class H1_ArmController(_ArmControllerLifecycle):
 
         state_deadline = time.monotonic() + 10.0
         while True:
+            if self._feedback_error is not None:
+                raise RuntimeError(str(self._feedback_error))
             lowstate, updated_at = self.lowstate_buffer.GetDataWithTimestamp()
             if lowstate is not None and 0.0 <= time.monotonic() - updated_at < 0.5:
                 break
             if self._stop_event.is_set() or time.monotonic() >= state_deadline:
-                self.stop()
                 raise RuntimeError("H1_ArmController requires fresh lowstate before publishing.")
-            time.sleep(0.05)
+            self._stop_event.wait(0.05)
         logger_mp.info("[H1_ArmController] Subscribe dds ok.")
 
         # initialize h1's lowcmd msg
@@ -1188,55 +1204,98 @@ class H1_ArmController(_ArmControllerLifecycle):
         self.msg.level_flag = 0xFF
         self.msg.gpio = 0
 
-        self.all_motor_q = np.array([motor.q for motor in lowstate.motor_state[:20]])
-        self.q_target = np.array([self.all_motor_q[id] for id in H1_JointArmIndex])
-        all_motor_dq = np.array([motor.dq for motor in lowstate.motor_state[:20]])
-        if (self.all_motor_q.shape != (20,) or all_motor_dq.shape != (20,)
-                or not np.isfinite(self.all_motor_q).all() or not np.isfinite(all_motor_dq).all()):
-            self.stop()
-            raise RuntimeError("H1_ArmController received invalid motor position or velocity state.")
-        if (np.any(self.q_target < self.ARM_POSITION_LIMITS[:, 0])
-                or np.any(self.q_target > self.ARM_POSITION_LIMITS[:, 1])):
-            self.stop()
-            raise RuntimeError("H1 measured arm state is outside validated joint limits.")
-        logger_mp.info(f"Current all body motor state q:\n{self.all_motor_q} \n")
-        logger_mp.info(f"Current two arms motor state q:\n{self.get_current_dual_arm_q()}\n")
-        logger_mp.info("Lock all joints except two arms...")
+        try:
+            self.all_motor_q = self._validated_motor_q(lowstate)
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise RuntimeError(str(exc)) from exc
+        self.q_target = self.all_motor_q[list(H1_JointArmIndex)]
 
+        arm_indices = set(H1_JointArmIndex)
         for id in H1_JointIndex:
-            if self._Is_weak_motor(id):
-                self.msg.motor_cmd[id].kp = self.kp_low
-                self.msg.motor_cmd[id].kd = self.kd_low
-                self.msg.motor_cmd[id].mode = 0x01
+            cmd = self.msg.motor_cmd[id]
+            weak = self._Is_weak_motor(id)
+            cmd.mode = 0x01 if weak else 0x0A
+            if self.seated and id not in arm_indices:
+                cmd.q, cmd.dq = self.POS_STOP_F, self.VEL_STOP_F
+                cmd.kp = cmd.kd = cmd.tau = 0.0
             else:
-                self.msg.motor_cmd[id].kp = self.kp_high
-                self.msg.motor_cmd[id].kd = self.kd_high
-                self.msg.motor_cmd[id].mode = 0x0A
-            self.msg.motor_cmd[id].q  = self.all_motor_q[id]
-        logger_mp.info("Lock OK!")
+                cmd.kp = self.kp_low if weak else self.kp_high
+                cmd.kd = self.kd_low if weak else self.kd_high
+                cmd.q = self.all_motor_q[id]
 
-        # initialize publish thread
-        self.publish_thread = threading.Thread(target=self._ctrl_motor_state)
         self.ctrl_lock = threading.Lock()
+        if not self.seated:
+            self._init_lowcmd_publisher()
+            self._start_publishing()
+        logger_mp.info("Initialize H1_ArmController OK!")
+
+    def stop(self, timeout=1.0):
+        stopped = super().stop(timeout)
+        if stopped:
+            for name in ("lowcmd_publisher", "lowstate_subscriber"):
+                endpoint = getattr(self, name, None)
+                if endpoint is not None:
+                    setattr(self, name, None)
+                    try:
+                        endpoint.Close()
+                    except Exception as exc:
+                        logger_mp.error(f"[H1_ArmController] Failed to close {name}: {exc}")
+                        stopped = False
+        return stopped
+
+    close = stop
+
+    @staticmethod
+    def _validated_motor_q(state):
+        values = np.asarray([(motor.q, motor.dq) for motor in state.motor_state], dtype=np.float64)
+        if values.shape != (H1_Num_Motors, 2) or not np.isfinite(values).all():
+            raise ValueError("H1 received invalid motor position or velocity state.")
+        q = values[:, 0]
+        error = h1_measured_arm_limit_error(q[list(H1_JointArmIndex)])
+        if error:
+            raise ValueError(error)
+        return q
+
+    def _init_lowcmd_publisher(self):
+        self.lowcmd_publisher = ChannelPublisher(kTopicLowCommand_Debug, go_LowCmd)
+        self.lowcmd_publisher.Init()
+
+    def _start_publishing(self):
+        self.publish_thread = threading.Thread(target=self._ctrl_motor_state)
         self.publish_thread.daemon = True
         self.publish_thread.start()
 
-        logger_mp.info("Initialize H1_ArmController OK!")
+    def activate_seated(self, tracking_deadline):
+        if not self.seated or self.publish_thread is not None or self._stop_event.is_set():
+            raise RuntimeError("H1 seated controller cannot be activated.")
+        if not np.isfinite(tracking_deadline) or tracking_deadline <= time.monotonic():
+            raise RuntimeError("H1 seated activation requires fresh Quest tracking.")
+        try:
+            self._init_lowcmd_publisher()
+            state, updated_at = self.lowstate_buffer.GetDataWithTimestamp()
+            now = time.monotonic()
+            if state is None or not 0.0 <= now - updated_at < 0.5:
+                raise RuntimeError("H1 seated activation requires fresh lowstate.")
+            if not now < tracking_deadline or self._stop_event.is_set():
+                raise RuntimeError("H1 seated activation requires fresh Quest tracking and a running subscriber.")
+            self.q_target = self._validated_motor_q(state)[list(H1_JointArmIndex)]
+            self._tracking_deadline = tracking_deadline
+            self._start_publishing()
+        except BaseException:
+            self.stop()
+            raise
 
     def _subscribe_motor_state(self):
-        while not self._stop_event.is_set():
-            msg = self.lowstate_subscriber.Read()
-            if msg is not None:
-                if len(msg.motor_state) != H1_Num_Motors:
-                    logger_mp.error("[H1] Unexpected motor count, stopping controller.")
-                    self._stop_event.set()
-                    return
-                lowstate = H1_LowState()
-                for id in range(H1_Num_Motors):
-                    lowstate.motor_state[id].q  = msg.motor_state[id].q
-                    lowstate.motor_state[id].dq = msg.motor_state[id].dq
-                self.lowstate_buffer.SetData(lowstate)
-            self._stop_event.wait(0.002)
+        try:
+            while not self._stop_event.is_set():
+                msg = self.lowstate_subscriber.Read(timeout=0.1)
+                if msg is not None:
+                    self._validated_motor_q(msg)
+                    self.lowstate_buffer.SetData(msg)
+        except Exception as exc:
+            self._feedback_error = str(exc)
+            logger_mp.error(f"[H1_ArmController] {exc} Stopping controller.")
+            self._stop_event.set()
 
     def clip_arm_q_target(self, target_q, velocity_limit):
         current_q = self.get_current_dual_arm_q()
@@ -1246,37 +1305,50 @@ class H1_ArmController(_ArmControllerLifecycle):
         return cliped_arm_q_target
 
     def _ctrl_motor_state(self):
+        try:
+            self._publish_motor_commands()
+        except Exception as exc:
+            logger_mp.error(f"[H1_ArmController] {exc}; stopping command publication.")
+        finally:
+            self._stop_event.set()
+
+    def _publish_motor_commands(self):
         while not self._stop_event.is_set():
             start_time = time.time()
 
-            if not self._fresh_valid_state():
-                logger_mp.error("[H1_ArmController] Lowstate stale or invalid; stopping command publication.")
-                self._stop_event.set()
-                break
+            state, updated_at = self.lowstate_buffer.GetDataWithTimestamp()
+            if state is None or not 0.0 <= time.monotonic() - updated_at < 0.5:
+                raise RuntimeError("Lowstate stale")
+            current_q = self._validated_motor_q(state)[list(H1_JointArmIndex)]
 
             with self.ctrl_lock:
                 arm_q_target     = self.q_target
                 arm_tauff_target = self.tauff_target
+                tracking_deadline = self._tracking_deadline
 
             arm_q_target = np.asarray(arm_q_target, dtype=np.float64)
             if (arm_q_target.shape != (8,) or not np.isfinite(arm_q_target).all()
                     or np.any(arm_q_target < self.ARM_POSITION_LIMITS[:, 0])
                     or np.any(arm_q_target > self.ARM_POSITION_LIMITS[:, 1])):
-                logger_mp.error("[H1_ArmController] Invalid or out-of-limit arm target; stopping command publication.")
-                self._stop_event.set()
-                break
-            current_q = self.get_current_dual_arm_q()
-            cliped_arm_q_target = _limit_velocity_step(
+                raise ValueError("Invalid or out-of-limit arm target")
+            arm_q_command = _limit_velocity_step(
                 current_q, arm_q_target, self.ARM_VELOCITY_LIMITS, self.control_dt
             )
+            arm_q_command = np.clip(arm_q_command, *self.ARM_POSITION_LIMITS.T)
 
             for idx, id in enumerate(H1_JointArmIndex):
-                self.msg.motor_cmd[id].q = cliped_arm_q_target[idx]
+                self.msg.motor_cmd[id].q = arm_q_command[idx]
                 self.msg.motor_cmd[id].dq = 0
-                self.msg.motor_cmd[id].tau = arm_tauff_target[idx]      
+                self.msg.motor_cmd[id].tau = arm_tauff_target[idx]
 
             self.msg.crc = self.crc.Crc(self.msg)
-            self.lowcmd_publisher.Write(self.msg)
+            if self._stop_event.is_set():
+                break
+            now = time.monotonic()
+            if now - updated_at >= 0.5 or (self.seated and not now < tracking_deadline):
+                raise RuntimeError("Lowstate or Quest tracking expired")
+            if self.lowcmd_publisher.Write(self.msg) is False:
+                raise RuntimeError("DDS write failed")
 
             if self._speed_gradual_max is True:
                 t_elapsed = start_time - self._gradual_start_time
@@ -1286,10 +1358,8 @@ class H1_ArmController(_ArmControllerLifecycle):
             all_t_elapsed = current_time - start_time
             sleep_time = max(0, (self.control_dt - all_t_elapsed))
             self._stop_event.wait(sleep_time)
-            # logger_mp.debug(f"arm_velocity_limit:{self.arm_velocity_limit}")
-            # logger_mp.debug(f"sleep_time:{sleep_time}")
 
-    def ctrl_dual_arm(self, q_target, tauff_target):
+    def ctrl_dual_arm(self, q_target, tauff_target, *, tracking_deadline=None):
         '''Set control target values q & tau of the left and right arm motors.'''
         q_target = np.asarray(q_target, dtype=np.float64)
         tauff_target = np.asarray(tauff_target, dtype=np.float64)
@@ -1299,6 +1369,13 @@ class H1_ArmController(_ArmControllerLifecycle):
                 or np.any(q_target > self.ARM_POSITION_LIMITS[:, 1])):
             raise ValueError("H1 IK target must be finite and within validated arm joint limits")
         with self.ctrl_lock:
+            if tracking_deadline is not None:
+                now = time.monotonic()
+                if (self._stop_event.is_set() or not now < self._tracking_deadline
+                        or not np.isfinite(tracking_deadline) or not now < tracking_deadline):
+                    self._stop_event.set()
+                    raise RuntimeError("H1 seated Quest tracking expired; restart the session to activate again.")
+                self._tracking_deadline = tracking_deadline
             self.q_target = q_target.copy()
             self.tauff_target = tauff_target.copy()
     
@@ -1358,20 +1435,6 @@ class H1_ArmController(_ArmControllerLifecycle):
         ]
         return motor_index.value in weak_motors
     
-class H1_JointArmIndex(IntEnum):
-    # Unlike G1 and H1_2, the arm order in DDS messages for H1 is right then left. 
-    # Therefore, the purpose of switching the order here is to maintain consistency with G1 and H1_2.
-    # Left arm
-    kLeftShoulderPitch = 16
-    kLeftShoulderRoll = 17
-    kLeftShoulderYaw = 18
-    kLeftElbow = 19
-    # Right arm
-    kRightShoulderPitch = 12
-    kRightShoulderRoll = 13
-    kRightShoulderYaw = 14
-    kRightElbow = 15
-
 class H1_JointIndex(IntEnum):
     kRightHipRoll = 0
     kRightHipPitch = 1

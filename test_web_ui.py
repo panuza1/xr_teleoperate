@@ -57,9 +57,13 @@ class ConfigurationTests(unittest.TestCase):
             "img_server_ip": "127.0.0.1", "image_transport": "webrtc",
             "network_interface": "lo", "headless": True, "sim": True,
             "ipc": True, "affinity": True, "return_arms_home_on_exit": True, "record": True,
+            "h1_seated": True, "hands_only": True, "enable_real_glove": True,
+            "disable_right_ring": True, "glove_port": 5005,
+            "authorize_hardware_movement": True, "confirm_hardware_mode": "H1",
             "task_dir": "/tmp/data", "task_name": "test", "task_goal": "goal",
             "task_desc": "description", "task_steps": "one; two",
         }
+        # Exercise argument serialization independently of the launcher's cross-option guards.
         config = {"values": values, "included": list(values), "extra_args": "--future-option value"}
         args = web_ui.build_teleop_args(config)
         for flag in web_ui.CLI_FLAGS:
