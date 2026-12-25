@@ -470,8 +470,12 @@ class G1_29_JointIndex(IntEnum):
     kNotUsedJoint5 = 34
 
 class G1_23_ArmController(_ArmControllerLifecycle):
-    def __init__(self, motion_mode = False, simulation_mode = False, lowcmd_topic = None):
+    def __init__(self, motion_mode = False, simulation_mode = False, lowcmd_topic = None, watchdog_timeout = None):
         self._init_lifecycle()
+        self.watchdog_timeout = watchdog_timeout
+        self.last_feedback_at = 0.0
+        self.last_target_at = None
+        self.watchdog_fault = False
         self.simulation_mode = simulation_mode
         self.motion_mode = motion_mode
 
@@ -593,6 +597,7 @@ class G1_23_ArmController(_ArmControllerLifecycle):
                 for id in range(G1_23_Num_Motors):
                     lowstate.motor_state[id].q  = msg.motor_state[id].q
                     lowstate.motor_state[id].dq = msg.motor_state[id].dq
+                self.last_feedback_at = time.monotonic()
                 self.lowstate_buffer.SetData(lowstate)
             self._stop_event.wait(0.002)
 
@@ -622,6 +627,14 @@ class G1_23_ArmController(_ArmControllerLifecycle):
         cliped_arm_q_target = current_q + delta / max(motion_scale, 1.0)
         return cliped_arm_q_target
 
+    def _watchdog_ok(self, now):
+        if self.watchdog_timeout is None:
+            return True
+        return (
+            now - self.last_feedback_at < self.watchdog_timeout
+            and (self.last_target_at is None or now - self.last_target_at < self.watchdog_timeout)
+        )
+
     def _ctrl_motor_state(self):
         if self.motion_mode:
             self.msg.motor_cmd[G1_23_JointIndex.kNotUsedJoint0].q = 1.0;
@@ -639,6 +652,11 @@ class G1_23_ArmController(_ArmControllerLifecycle):
                 break
 
             with self.ctrl_lock:
+                if not self._watchdog_ok(time.monotonic()):
+                    self.watchdog_fault = True
+                    self._stop_event.set()
+                    logger_mp.error("[G1_23_ArmController] Watchdog timeout on feedback or target; stopping publisher.")
+                    break
                 arm_q_target     = self.q_target
                 arm_tauff_target = self.tauff_target
 
@@ -668,7 +686,15 @@ class G1_23_ArmController(_ArmControllerLifecycle):
 
     def ctrl_dual_arm(self, q_target, tauff_target):
         '''Set control target values q & tau of the left and right arm motors.'''
+        if self.watchdog_timeout is not None and (
+            np.shape(q_target) != (10,) or np.shape(tauff_target) != (10,)
+            or not np.isfinite(q_target).all() or not np.isfinite(tauff_target).all()
+        ):
+            self.watchdog_fault = True
+            self._stop_event.set()
+            raise ValueError("Invalid G1_23 arm target or feedforward")
         with self.ctrl_lock:
+            self.last_target_at = time.monotonic()
             self.q_target = q_target
             self.tauff_target = tauff_target
 

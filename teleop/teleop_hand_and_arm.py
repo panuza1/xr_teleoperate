@@ -180,6 +180,8 @@ if __name__ == '__main__':
     parser.add_argument('--affinity', action = 'store_true', help = 'Enable high priority and set CPU affinity mode')
     parser.add_argument('--return-arms-home-on-exit', action='store_true',
                         help='Move arms to zero on exit after a clean operator stop; requires adequate clearance.')
+    parser.add_argument('--quest-timeout', type=float,
+                        help='Opt-in stationary G1_23 Quest controller freshness timeout in seconds (0 < t <= 1).')
     # record mode and task info
     parser.add_argument('--record', action = 'store_true', help = 'Enable data recording mode')
     parser.add_argument('--task-dir', type = str, default = './utils/data/', help = 'path to save data')
@@ -227,6 +229,13 @@ if __name__ == '__main__':
     hand_tracking_input = args.input_mode in ('hand', 'hybrid')
     body_tracking_input = args.input_mode == 'body-controller'
     controller_locomotion = not args.hands_only and controller_locomotion_enabled(args.motion, args.arm, args.locomotion_input)
+    if args.quest_timeout is not None and (
+        not 0 < args.quest_timeout <= 1 or args.arm != "G1_23"
+        or args.input_mode != "controller" or controller_locomotion or args.hands_only
+    ):
+        parser.error("--quest-timeout requires stationary G1_23 controller input with arms enabled")
+    quest_tracking_started = False
+    quest_fault = False
     duet_sim = (
         args.sim and args.arm == "G1_23" and body_tracking_input
         and args.locomotion_input == "quest"
@@ -363,6 +372,7 @@ if __name__ == '__main__':
                 motion_mode=args.motion,
                 simulation_mode=args.sim,
                 lowcmd_topic="rt/arm_targets" if duet_sim else None,
+                watchdog_timeout=args.quest_timeout,
             )
         elif args.arm == "H1_2":
             arm_ik = H1_2_ArmIK(reach_gain=args.arm_reach_gain)
@@ -572,6 +582,29 @@ if __name__ == '__main__':
 
             # get xr's tele data
             tele_data = tv_wrapper.get_tele_data()
+            if args.quest_timeout is not None:
+                if arm_ctrl is not None and getattr(arm_ctrl, "watchdog_fault", False):
+                    quest_fault = True
+                    EXIT_REASON = "watchdog_fault"
+                    break
+                now = time.monotonic()
+                timestamps = (
+                    tele_data.left_controller_data_updated_at,
+                    tele_data.right_controller_data_updated_at,
+                )
+                fresh = tele_data.motion_data_ready and all(
+                    stamp is not None and 0 <= now - stamp < args.quest_timeout
+                    for stamp in timestamps
+                )
+                if not fresh:
+                    if quest_tracking_started:
+                        quest_fault = True
+                        EXIT_REASON = "quest_timeout"
+                        logger_mp.error("Quest tracking lost. Stopping arm publisher.")
+                        break
+                    time.sleep(1 / args.frequency)
+                    continue
+                quest_tracking_started = True
             if args.h1_seated:
                 tracking_deadline = h1_seated_tracking_deadline(tele_data)
             if glove_socket is not None:
