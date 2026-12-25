@@ -122,6 +122,13 @@ class MotionSwitcherRestoreTest(unittest.TestCase):
             (43, {"name": "ai"}),
         )
 
+    def test_enter_debug_mode_rejects_missing_mode_after_release(self):
+        client = _Client(checks=[(0, {"name": "ai"}), (0, {})])
+        switcher = self.make_switcher(client)
+        self.assertEqual(switcher.Enter_Debug_Mode(retry_interval_s=0), (None, {}))
+        self.assertTrue(switcher.debug_mode_released)
+        self.assertEqual(client.releases, 1)
+
     def test_enter_debug_mode_attempts_are_bounded(self):
         client = _Client(
             checks=[(0, {"name": "ai"}), (0, {"name": "ai"})]

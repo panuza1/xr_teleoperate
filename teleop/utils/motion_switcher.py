@@ -22,18 +22,23 @@ class MotionSwitcher:
         self.msc.Init()
 
     def Enter_Debug_Mode(self, max_attempts=10, retry_interval_s=1.0):
+        self.debug_mode_released = False
         try:
             for attempt in range(max_attempts + 1):
                 status, result = self.msc.CheckMode()
                 if status != 0 or not isinstance(result, dict):
                     return status, result
-                if not result.get('name'):
+                mode = result.get("name")
+                if not isinstance(mode, str):
+                    return None, result
+                if mode == "":
                     return status, result
                 if attempt == max_attempts:
                     return None, result
                 status, _ = self.msc.ReleaseMode()
                 if status != 0:
                     return status, result
+                self.debug_mode_released = True
                 time.sleep(retry_interval_s)
         except Exception:
             return None, None

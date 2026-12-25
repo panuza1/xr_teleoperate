@@ -120,7 +120,10 @@ class _ChannelSubscriber:
     def Init(self):
         pass
 
-    def Read(self):
+    def Close(self):
+        pass
+
+    def Read(self, timeout=None):
         return types.SimpleNamespace(mode_machine=7, motor_state=_motor_state())
 
 

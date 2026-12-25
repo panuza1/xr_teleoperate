@@ -75,7 +75,7 @@ class InspireSimulationWorkerTest(unittest.TestCase):
         with (
             patch.object(robot_hand_inspire, "ChannelPublisher", _Endpoint),
             patch.object(robot_hand_inspire, "ChannelSubscriber", _Endpoint),
-            patch.object(robot_hand_inspire, "HandRetargeting", return_value=object()),
+            patch.dict(sys.modules, {_hand_retargeting.__name__: _hand_retargeting}),
             patch.object(robot_hand_inspire, "Process", _Process),
             patch.object(robot_hand_inspire.threading, "Thread", _Thread),
             patch.object(robot_hand_inspire.Inspire_Controller_DFX,
@@ -209,6 +209,7 @@ class InspireSimulationWorkerTest(unittest.TestCase):
             robot_hand_inspire.Inspire_Controller_DFX
         )
         controller.fps = 100.0
+        controller.simulation_mode = True
         controller._state_lock = threading.Lock()
         controller._state_updated_at = time.monotonic()
         controller._state_lost = [0] * 12

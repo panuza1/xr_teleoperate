@@ -24,7 +24,7 @@ Before using a physical G1:
 - Keep the physical e-stop ready and use a second person as a spotter.
 - Test Quest input with the no-DDS inspector before enabling walking.
 - On shutdown, the program requests an acknowledged zero-velocity Loco command before handling the arms. If zero velocity cannot be acknowledged, use the physical e-stop.
-- `LocoClient.Damp()` is a locomotion mode request, not an emergency stop. Pressing `q` returns the arms home; `--return-arms-home-on-exit` also enables this for controller exit. Homing is skipped after Ctrl+C, errors, an unconfirmed locomotion stop, or stale arm state.
+- `LocoClient.Damp()` requests a locomotion mode. Use the physical emergency stop in an emergency. To return the arms home on `q` or controller exit, pass `--return-arms-home-on-exit`. Homing requires fresh arm feedback and an acknowledged locomotion stop when Quest controls walking.
 
 ## Installation
 
@@ -54,6 +54,10 @@ pip install -r requirements.txt
 pip install -e teleop/teleimager --no-deps
 pip install -e teleop/televuer
 ```
+
+On Jetson and other ARM64 hosts, use the Conda environment's Pinocchio build with
+CasADi bindings. If a user-site pip install shadows it, launch with
+`PYTHONNOUSERSITE=1` after installing the teleop dependencies into the environment.
 
 Install Unitree SDK2:
 
@@ -226,6 +230,14 @@ python teleop_hand_and_arm.py \
   --img-server-ip 192.168.123.164 \
   --image-transport zmq
 ```
+
+Physical G1_23 arm commands begin after `r`. For Quest controllers with VRTRIX
+and Inspire DFX, use `--motion --locomotion-input none` when the native G1
+motion service should keep control of the legs. Without `--motion`, the
+low-level controller holds the measured leg and waist positions. A stationary
+G1_23 glove session uses a 0.5 s Quest and arm-target watchdog by default.
+`--quest-timeout` can set a different timeout up to 1 second. Restart the
+session after a watchdog stop.
 
 ### Terminal 2 — Hand-tracked arms + Unitree controller walking
 

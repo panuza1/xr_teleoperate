@@ -25,6 +25,8 @@ def controller_locomotion_enabled(motion, arm, source="quest"):
 
 def controller_input_fresh(tele_data, now=None, side="right"):
     updated_at = getattr(tele_data, f"{side}_controller_data_updated_at")
+    if updated_at is None or updated_at <= 0.0:
+        return False
     age = (time.monotonic() if now is None else now) - updated_at
     return 0.0 <= age < CONTROLLER_INPUT_TIMEOUT
 

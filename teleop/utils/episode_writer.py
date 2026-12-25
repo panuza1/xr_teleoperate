@@ -4,9 +4,8 @@ import json
 import datetime
 import numpy as np
 import time
-from .rerun_visualizer import RerunLogger
 from queue import Queue, Empty
-from threading import Thread
+from threading import Lock, Thread
 import logging_mp
 logger_mp = logging_mp.getLogger(__name__)
 
@@ -34,6 +33,7 @@ class EpisodeWriter():
 
         self.rerun_log = rerun_log
         if self.rerun_log:
+            from .rerun_visualizer import RerunLogger
             logger_mp.info("==> RerunLogger initializing...\n")
             self.rerun_logger = RerunLogger(prefix="online/", IdxRangeBoundary = 60, memory_limit = "300MB")
             logger_mp.info("==> RerunLogger initializing ok.\n")
@@ -55,6 +55,8 @@ class EpisodeWriter():
         self.item_data_queue = Queue(-1)
         self.stop_worker = False
         self.need_save = False  # Flag to indicate when save_episode is triggered
+        self.save_error = None
+        self._save_lock = Lock()
         self.worker_thread = Thread(target=self.process_queue)
         self.worker_thread.start()
 
@@ -95,6 +97,8 @@ class EpisodeWriter():
         Note:
             Once successfully created, this function will only be available again after save_episode complete its save task.
         """
+        if self.save_error is not None:
+            raise RuntimeError("Could not save the previous episode") from self.save_error
         if not self.is_available:
             logger_mp.info("==> The class is currently unavailable for new operations. Please wait until ongoing tasks are completed.")
             return False  # Return False if the class is unavailable
@@ -125,9 +129,6 @@ class EpisodeWriter():
             f.write('"text": ' + json.dumps(self.text, ensure_ascii=False, indent=4) + ',\n')
             f.write('"data": [\n')
         self.first_item = True   # Flag to handle commas in JSON array
-
-        if self.rerun_log:
-            self.online_logger = RerunLogger(prefix="online/", IdxRangeBoundary = 60, memory_limit="300MB")
 
         self.is_available = False  # After the episode is created, the class is marked as unavailable until the episode is successfully saved
         logger_mp.info(f"==> New episode created: {self.episode_dir}")
@@ -185,7 +186,14 @@ class EpisodeWriter():
         
             # Check if save_episode was triggered
             if self.need_save and self.item_data_queue.empty():
-                self._save_episode()
+                try:
+                    self._save_episode()
+                except OSError as exc:
+                    with self._save_lock:
+                        self.save_error = exc
+                        self.need_save = False
+                        self.is_available = True
+                    logger_mp.error(f"Could not finalize {self.json_path}: {exc}")
 
     def _process_item_data(self, item_data):
         idx = item_data['idx']
@@ -198,7 +206,7 @@ class EpisodeWriter():
             for idx_color, (color_key, color) in enumerate(colors.items()):
                 color_name = f'{str(idx).zfill(6)}_{color_key}.jpg'
                 if not cv2.imwrite(os.path.join(self.color_dir, color_name), color):
-                    logger_mp.info(f"Failed to save color image.")
+                    raise OSError(f"Failed to save color image {color_name}")
                 item_data['colors'][color_key] = os.path.join('colors', color_name)
 
         # Save depths
@@ -206,7 +214,7 @@ class EpisodeWriter():
             for idx_depth, (depth_key, depth) in enumerate(depths.items()):
                 depth_name = f'{str(idx).zfill(6)}_{depth_key}.jpg'
                 if not cv2.imwrite(os.path.join(self.depth_dir, depth_name), depth):
-                    logger_mp.info(f"Failed to save depth image.")
+                    raise OSError(f"Failed to save depth image {depth_name}")
                 item_data['depths'][depth_key] = os.path.join('depths', depth_name)
 
         # Save audios
@@ -217,10 +225,9 @@ class EpisodeWriter():
                 item_data['audios'][mic] = os.path.join('audios', audio_name)
 
         # Update episode data
+        entry = json.dumps(item_data, ensure_ascii=False, indent=4)
         with open(self.json_path, "a", encoding="utf-8") as f:
-            if not self.first_item:
-                f.write(",\n")
-            f.write(json.dumps(item_data, ensure_ascii=False, indent=4))
+            f.write(entry if self.first_item else ",\n" + entry)
             self.first_item = False
 
         # Log data if necessary
@@ -233,7 +240,10 @@ class EpisodeWriter():
         """
         Trigger the save operation. This sets the save flag, and the process_queue thread will handle it.
         """
-        self.need_save = True  # Set the save flag
+        with self._save_lock:
+            if self.is_available or self.need_save:
+                return
+            self.need_save = True
         logger_mp.info(f"==> Episode saved start...")
 
     def _save_episode(self):
@@ -243,8 +253,9 @@ class EpisodeWriter():
         with open(self.json_path, "a", encoding="utf-8") as f:
             f.write("\n]\n}")      # Close the JSON array and object
 
-        self.need_save = False     # Reset the save flag
-        self.is_available = True   # Mark the class as available after saving
+        with self._save_lock:
+            self.need_save = False
+            self.is_available = True
         logger_mp.info(f"==> Episode saved successfully to {self.json_path}.")
 
     def close(self):
@@ -258,3 +269,5 @@ class EpisodeWriter():
             time.sleep(0.01)
         self.stop_worker = True
         self.worker_thread.join()
+        if self.save_error is not None:
+            raise RuntimeError("Could not save the episode") from self.save_error

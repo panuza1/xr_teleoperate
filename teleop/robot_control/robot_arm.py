@@ -470,12 +470,14 @@ class G1_29_JointIndex(IntEnum):
     kNotUsedJoint5 = 34
 
 class G1_23_ArmController(_ArmControllerLifecycle):
-    def __init__(self, motion_mode = False, simulation_mode = False, lowcmd_topic = None, watchdog_timeout = None):
+    def __init__(self, motion_mode=False, simulation_mode=False, lowcmd_topic=None,
+                 watchdog_timeout=None, *, defer_start=False):
         self._init_lifecycle()
         self.watchdog_timeout = watchdog_timeout
-        self.last_feedback_at = 0.0
         self.last_target_at = None
+        self.tracking_deadline = None
         self.watchdog_fault = False
+        self.arm_sdk_weight = 1.0
         self.simulation_mode = simulation_mode
         self.motion_mode = motion_mode
 
@@ -498,7 +500,14 @@ class G1_23_ArmController(_ArmControllerLifecycle):
         self._gradual_start_time = None
         self._gradual_time = None
 
-        
+        self.lowcmd_publisher = self.lowstate_subscriber = None
+        try:
+            self._init_controller(lowcmd_topic, defer_start)
+        except BaseException:
+            self.stop()
+            raise
+
+    def _init_controller(self, lowcmd_topic, defer_start):
         if lowcmd_topic is not None:
             self.lowcmd_publisher = ChannelPublisher(lowcmd_topic, hg_LowCmd)
         elif self.motion_mode:
@@ -524,8 +533,6 @@ class G1_23_ArmController(_ArmControllerLifecycle):
             ):
                 break
             if time.monotonic() >= state_deadline:
-                self._stop_event.set()
-                self.subscribe_thread.join(timeout=1.0)
                 raise RuntimeError(
                     "G1_23 arm controller requires fresh valid lowstate before publishing."
                 )
@@ -533,18 +540,30 @@ class G1_23_ArmController(_ArmControllerLifecycle):
             time.sleep(0.05)
         logger_mp.info("[G1_23_ArmController] Subscribe dds ok.")
 
-        # initialize hg's lowcmd msg
+        self.ctrl_lock = threading.Lock()
+        if not defer_start:
+            self.start()
+
+    def start(self, tracking_deadline=None):
+        if self.publish_thread is not None or self._stop_event.is_set():
+            raise RuntimeError("G1_23 arm controller cannot be started.")
+        lowstate, updated_at = self.lowstate_buffer.GetDataWithTimestamp()
+        now = time.monotonic()
+        max_age = min(G1_23_STATE_MAX_AGE, self.watchdog_timeout or G1_23_STATE_MAX_AGE)
+        if lowstate is None or not 0.0 <= now - updated_at < max_age:
+            raise RuntimeError("G1_23 arm startup requires fresh valid lowstate.")
+        if tracking_deadline is not None and not now < tracking_deadline:
+            raise RuntimeError("G1_23 arm startup requires fresh Quest tracking.")
+
         self.crc = CRC()
         self.msg = unitree_hg_msg_dds__LowCmd_()
         self.msg.mode_pr = 0
         self.msg.mode_machine = getattr(lowstate, "mode_machine", None)
         if self.msg.mode_machine is None:
-            self._stop_event.set()
-            self.subscribe_thread.join(timeout=1.0)
             raise RuntimeError("G1_23 lowstate is missing mode_machine.")
 
-        self.all_motor_q = self.get_current_motor_q()
-        self.q_target = self.get_current_dual_arm_q().copy()
+        self.all_motor_q = np.array([lowstate.motor_state[joint].q for joint in G1_23_JointIndex])
+        self.q_target = self.all_motor_q[list(G1_23_JointArmIndex)]
         if (
             self.all_motor_q.shape != (G1_23_Num_Motors,)
             or self.q_target.shape != (len(G1_23_JointArmIndex),)
@@ -553,15 +572,13 @@ class G1_23_ArmController(_ArmControllerLifecycle):
             or np.any(self.q_target < G1_23_ARM_POSITION_LIMITS[:, 0])
             or np.any(self.q_target > G1_23_ARM_POSITION_LIMITS[:, 1])
         ):
-            self._stop_event.set()
-            self.subscribe_thread.join(timeout=1.0)
             raise RuntimeError("G1_23 lowstate contains invalid arm joint positions.")
-        logger_mp.info(f"Current all body motor state q:\n{self.all_motor_q} \n")
-        logger_mp.info(f"Current two arms motor state q:\n{self.get_current_dual_arm_q()}\n")
-        logger_mp.info("Lock all joints except two arms...")
 
-        arm_indices = set(member.value for member in G1_23_JointArmIndex)
+        arm_indices = set(G1_23_JointArmIndex)
         for id in G1_23_JointIndex:
+            if (id not in arm_indices
+                    and (self.motion_mode or (not self.simulation_mode and id > G1_23_JointIndex.kWaistYaw))):
+                continue
             self.msg.motor_cmd[id].mode = 1
             if id.value in arm_indices:
                 if self._Is_wrist_motor(id):
@@ -578,10 +595,8 @@ class G1_23_ArmController(_ArmControllerLifecycle):
                     self.msg.motor_cmd[id].kp = self.kp_high
                     self.msg.motor_cmd[id].kd = self.kd_high
             self.msg.motor_cmd[id].q  = self.all_motor_q[id]
-        logger_mp.info("Lock OK!")
-
-        # initialize publish thread
-        self.ctrl_lock = threading.Lock()
+        self.tracking_deadline = tracking_deadline
+        self.last_target_at = now if tracking_deadline is not None else None
         self.publish_thread = threading.Thread(target=self._ctrl_motor_state)
         self.publish_thread.daemon = True
         self.publish_thread.start()
@@ -589,17 +604,30 @@ class G1_23_ArmController(_ArmControllerLifecycle):
         logger_mp.info("Initialize G1_23_ArmController OK!")
 
     def _subscribe_motor_state(self):
-        while not self._stop_event.is_set():
-            msg = self.lowstate_subscriber.Read()
-            if msg is not None and self._valid_g1_23_state(msg):
-                lowstate = G1_23_LowState()
-                lowstate.mode_machine = msg.mode_machine
-                for id in range(G1_23_Num_Motors):
-                    lowstate.motor_state[id].q  = msg.motor_state[id].q
-                    lowstate.motor_state[id].dq = msg.motor_state[id].dq
-                self.last_feedback_at = time.monotonic()
-                self.lowstate_buffer.SetData(lowstate)
-            self._stop_event.wait(0.002)
+        try:
+            while not self._stop_event.is_set():
+                msg = self.lowstate_subscriber.Read(timeout=0.1)
+                if msg is not None and self._valid_g1_23_state(msg):
+                    self.lowstate_buffer.SetData(msg)
+        finally:
+            self._stop_event.set()
+
+    def stop(self, timeout=1.0):
+        if not super().stop(timeout):
+            return False
+        stopped = True
+        for name in ("lowcmd_publisher", "lowstate_subscriber"):
+            endpoint = getattr(self, name, None)
+            if endpoint is not None:
+                setattr(self, name, None)
+                try:
+                    endpoint.Close()
+                except Exception as exc:
+                    logger_mp.error(f"[G1_23_ArmController] Failed to close {name}: {exc}")
+                    stopped = False
+        return stopped
+
+    close = stop
 
     @staticmethod
     def _valid_g1_23_state(msg):
@@ -620,50 +648,49 @@ class G1_23_ArmController(_ArmControllerLifecycle):
         except (AttributeError, IndexError, TypeError, ValueError):
             return False
 
-    def clip_arm_q_target(self, target_q, velocity_limit):
-        current_q = self.get_current_dual_arm_q()
+    def clip_arm_q_target(self, target_q, velocity_limit, current_q=None):
+        if current_q is None:
+            current_q = self.get_current_dual_arm_q()
         delta = target_q - current_q
         motion_scale = np.max(np.abs(delta)) / (velocity_limit * self.control_dt)
         cliped_arm_q_target = current_q + delta / max(motion_scale, 1.0)
         return cliped_arm_q_target
 
-    def _watchdog_ok(self, now):
-        if self.watchdog_timeout is None:
-            return True
-        return (
-            now - self.last_feedback_at < self.watchdog_timeout
-            and (self.last_target_at is None or now - self.last_target_at < self.watchdog_timeout)
-        )
-
     def _ctrl_motor_state(self):
-        if self.motion_mode:
-            self.msg.motor_cmd[G1_23_JointIndex.kNotUsedJoint0].q = 1.0;
+        try:
+            self._publish_motor_commands()
+        except Exception:
+            logger_mp.exception("[G1_23_ArmController] Arm publisher failed.")
+        finally:
+            self._stop_event.set()
 
+    def _publish_motor_commands(self):
         while not self._stop_event.is_set():
-            start_time = time.time()
+            start_time = time.monotonic()
 
-            _lowstate, updated_at = self.lowstate_buffer.GetDataWithTimestamp()
+            lowstate, updated_at = self.lowstate_buffer.GetDataWithTimestamp()
+            max_age = min(G1_23_STATE_MAX_AGE, self.watchdog_timeout or G1_23_STATE_MAX_AGE)
             if (
-                _lowstate is None
-                or not 0.0 <= time.monotonic() - updated_at < G1_23_STATE_MAX_AGE
+                lowstate is None
+                or not 0.0 <= time.monotonic() - updated_at < max_age
+                or lowstate.mode_machine != self.msg.mode_machine
             ):
-                logger_mp.error("[G1_23_ArmController] Lowstate stale; stopping arm command publishing.")
-                self._stop_event.set()
-                break
+                logger_mp.error("[G1_23_ArmController] Lowstate stale or mode changed; stopping arm publication.")
+                return
 
             with self.ctrl_lock:
-                if not self._watchdog_ok(time.monotonic()):
-                    self.watchdog_fault = True
-                    self._stop_event.set()
-                    logger_mp.error("[G1_23_ArmController] Watchdog timeout on feedback or target; stopping publisher.")
-                    break
-                arm_q_target     = self.q_target
+                tracking_deadline = self.tracking_deadline
+                last_target_at = self.last_target_at
+                arm_q_target = self.q_target
                 arm_tauff_target = self.tauff_target
+                if self.motion_mode:
+                    self.msg.motor_cmd[G1_23_JointIndex.kNotUsedJoint0].q = self.arm_sdk_weight
 
             if self.simulation_mode:
                 cliped_arm_q_target = arm_q_target
             else:
-                cliped_arm_q_target = self.clip_arm_q_target(arm_q_target, velocity_limit = self.arm_velocity_limit)
+                current_q = np.array([lowstate.motor_state[joint].q for joint in G1_23_JointArmIndex])
+                cliped_arm_q_target = self.clip_arm_q_target(arm_q_target, self.arm_velocity_limit, current_q)
 
             for idx, id in enumerate(G1_23_JointArmIndex):
                 self.msg.motor_cmd[id].q = cliped_arm_q_target[idx]
@@ -671,48 +698,77 @@ class G1_23_ArmController(_ArmControllerLifecycle):
                 self.msg.motor_cmd[id].tau = arm_tauff_target[idx]      
 
             self.msg.crc = self.crc.Crc(self.msg)
-            self.lowcmd_publisher.Write(self.msg)
+            now = time.monotonic()
+            if ((tracking_deadline is not None and now >= tracking_deadline)
+                    or (self.watchdog_timeout is not None and last_target_at is not None
+                        and now - last_target_at >= self.watchdog_timeout)):
+                self.watchdog_fault = True
+                logger_mp.error("[G1_23_ArmController] Quest tracking or arm target expired.")
+                return
+            if self._stop_event.is_set() or now - updated_at >= max_age:
+                return
+            if self.lowcmd_publisher.Write(self.msg) is False:
+                logger_mp.error("[G1_23_ArmController] DDS write failed; stopping arm publication.")
+                return
 
             if self._speed_gradual_max is True:
                 t_elapsed = start_time - self._gradual_start_time
-                self.arm_velocity_limit = 20.0 + (10.0 * min(1.0, t_elapsed / 5.0))
+                self.arm_velocity_limit = 20.0 + (10.0 * np.clip(t_elapsed / self._gradual_time, 0.0, 1.0))
 
-            current_time = time.time()
+            current_time = time.monotonic()
             all_t_elapsed = current_time - start_time
             sleep_time = max(0, (self.control_dt - all_t_elapsed))
             self._stop_event.wait(sleep_time)
             # logger_mp.debug(f"arm_velocity_limit:{self.arm_velocity_limit}")
             # logger_mp.debug(f"sleep_time:{sleep_time}")
 
-    def ctrl_dual_arm(self, q_target, tauff_target):
+    def ctrl_dual_arm(self, q_target, tauff_target, *, tracking_deadline=None):
         '''Set control target values q & tau of the left and right arm motors.'''
-        if self.watchdog_timeout is not None and (
-            np.shape(q_target) != (10,) or np.shape(tauff_target) != (10,)
+        q_target = np.array(q_target, dtype=np.float64, copy=True)
+        tauff_target = np.array(tauff_target, dtype=np.float64, copy=True)
+        if (
+            q_target.shape != (10,) or tauff_target.shape != (10,)
             or not np.isfinite(q_target).all() or not np.isfinite(tauff_target).all()
+            or np.any(q_target < G1_23_ARM_POSITION_LIMITS[:, 0])
+            or np.any(q_target > G1_23_ARM_POSITION_LIMITS[:, 1])
         ):
             self.watchdog_fault = True
             self._stop_event.set()
             raise ValueError("Invalid G1_23 arm target or feedforward")
         with self.ctrl_lock:
-            self.last_target_at = time.monotonic()
+            now = time.monotonic()
+            if tracking_deadline is not None:
+                if not now < tracking_deadline:
+                    self.watchdog_fault = True
+                    self._stop_event.set()
+                    raise RuntimeError("Quest tracking expired before the arm target was ready.")
+                self.tracking_deadline = tracking_deadline
+            self.last_target_at = now
             self.q_target = q_target
             self.tauff_target = tauff_target
 
     def get_mode_machine(self):
         '''Return current dds mode machine.'''
-        return self.lowstate_subscriber.Read().mode_machine
+        return self.lowstate_buffer.GetData().mode_machine
     
     def get_current_motor_q(self):
         '''Return current state q of all body motors.'''
-        return np.array([self.lowstate_buffer.GetData().motor_state[id].q for id in G1_23_JointIndex])
+        state = self.lowstate_buffer.GetData()
+        return np.array([state.motor_state[id].q for id in G1_23_JointIndex])
+
+    def get_current_dual_arm_state(self):
+        state = self.lowstate_buffer.GetData()
+        q, dq = np.array([(state.motor_state[joint].q, state.motor_state[joint].dq)
+                         for joint in G1_23_JointArmIndex]).T
+        return q, dq
     
     def get_current_dual_arm_q(self):
         '''Return current state q of the left and right arm motors.'''
-        return np.array([self.lowstate_buffer.GetData().motor_state[id].q for id in G1_23_JointArmIndex])
+        return self.get_current_dual_arm_state()[0]
     
     def get_current_dual_arm_dq(self):
         '''Return current state dq of the left and right arm motors.'''
-        return np.array([self.lowstate_buffer.GetData().motor_state[id].dq for id in G1_23_JointArmIndex])
+        return self.get_current_dual_arm_state()[1]
     
     def ctrl_dual_arm_go_home(self):
         '''Move both the left and right arms of the robot to their home position by setting the target joint angles (q) and torques (tau) to zero.'''
@@ -720,24 +776,28 @@ class G1_23_ArmController(_ArmControllerLifecycle):
         max_attempts = 100
         current_attempts = 0
         with self.ctrl_lock:
+            self.tracking_deadline = None
+            self.last_target_at = None
             self.q_target = np.zeros(10)
-            # self.tauff_target = np.zeros(10)
+            self.tauff_target = np.zeros(10)
         tolerance = 0.05  # Tolerance threshold for joint angles to determine "close to zero", can be adjusted based on your motor's precision requirements
-        while current_attempts < max_attempts:
+        while current_attempts < max_attempts and not self._stop_event.is_set():
             current_q = self.get_current_dual_arm_q()
             if np.all(np.abs(current_q) < tolerance):
                 if self.motion_mode:
                     for weight in np.linspace(1, 0, num=101):
-                        self.msg.motor_cmd[G1_23_JointIndex.kNotUsedJoint0].q = weight;
-                        time.sleep(0.02)
+                        with self.ctrl_lock:
+                            self.arm_sdk_weight = weight
+                        if self._stop_event.wait(0.02):
+                            return
                 logger_mp.info("[G1_23_ArmController] both arms have reached the home position.")
                 break
             current_attempts += 1
-            time.sleep(0.05)
+            self._stop_event.wait(0.05)
 
     def speed_gradual_max(self, t = 5.0):
         '''Parameter t is the total time required for arms velocity to gradually increase to its maximum value, in seconds. The default is 5.0.'''
-        self._gradual_start_time = time.time()
+        self._gradual_start_time = time.monotonic()
         self._gradual_time = t
         self._speed_gradual_max = True
 

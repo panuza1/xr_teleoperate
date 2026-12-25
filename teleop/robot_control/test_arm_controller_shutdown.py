@@ -24,6 +24,9 @@ class _Publisher:
     def Init(self):
         pass
 
+    def Close(self):
+        pass
+
     def Write(self, _message):
         self.writes += 1
         if self.first_command is None:
@@ -223,6 +226,51 @@ class ArmControllerShutdownTest(unittest.TestCase):
                 simulation_mode=True, lowcmd_topic="rt/arm_targets"
             )
         self.assertEqual(_Publisher.instances[-1].topic, "rt/arm_targets")
+        self.assertTrue(controller.stop())
+
+    def test_g1_23_defers_physical_commands_and_arm_sdk_leaves_legs_and_waist_clear(self):
+        with patch.object(self.module.threading, "Thread", _InlineThread):
+            controller = self.module.G1_23_ArmController(motion_mode=True, defer_start=True)
+            publisher = controller.lowcmd_publisher
+            self.assertEqual(publisher.writes, 0)
+            controller.start()
+        self.assertEqual(publisher.writes, 1)
+        for command in controller.msg.motor_cmd[:15]:
+            self.assertEqual((command.mode, command.q, command.kp, command.kd), (0, 0, 0, 0))
+        self.assertEqual(controller.msg.motor_cmd[29].q, 1.0)
+        self.assertTrue(controller.stop())
+
+    def test_g1_23_expired_quest_frame_stops_even_with_recent_ik_target(self):
+        with patch.object(self.module.threading, "Thread", _InlineThread):
+            controller = self.module.G1_23_ArmController(
+                motion_mode=True, defer_start=True, watchdog_timeout=0.5
+            )
+            controller.start()
+        controller._stop_event.clear()
+        controller.last_target_at = time.monotonic()
+        controller.tracking_deadline = controller.last_target_at - 0.01
+        controller.lowcmd_publisher.Write = Mock()
+        controller._ctrl_motor_state()
+        controller.lowcmd_publisher.Write.assert_not_called()
+        self.assertTrue(controller.watchdog_fault)
+        self.assertTrue(controller._stop_event.is_set())
+        self.assertTrue(controller.stop())
+
+    def test_g1_23_expired_frame_cannot_refresh_target_watchdog(self):
+        with patch.object(self.module.threading, "Thread", _InlineThread):
+            controller = self.module.G1_23_ArmController(defer_start=True, watchdog_timeout=0.5)
+        with self.assertRaisesRegex(RuntimeError, "expired"):
+            controller.ctrl_dual_arm(np.zeros(10), np.zeros(10), tracking_deadline=time.monotonic() - 0.01)
+        self.assertIsNone(controller.last_target_at)
+        self.assertTrue(controller.stop())
+
+    def test_g1_23_failed_dds_write_stops_publisher(self):
+        with patch.object(self.module.threading, "Thread", _InlineThread):
+            controller = self.module.G1_23_ArmController(motion_mode=True, defer_start=True)
+            controller.lowcmd_publisher.Write = Mock(return_value=False)
+            controller.start()
+        controller.lowcmd_publisher.Write.assert_called_once()
+        self.assertTrue(controller._stop_event.is_set())
         self.assertTrue(controller.stop())
 
     def test_g1_23_rejects_missing_or_stale_state_before_publishing(self):

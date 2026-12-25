@@ -8,6 +8,7 @@ from multiprocessing import Array
 from unittest.mock import Mock, patch
 
 from teleop.utils.vrtrix_glove import (
+    MAX_GLOVE_PACKETS_PER_POLL,
     glove_sample_fresh,
     glove_command_allowed,
     parse_glove_packet,
@@ -150,6 +151,15 @@ class VrtrixGloveTest(unittest.TestCase):
         self.assertTrue(glove_sample_fresh(10.0, now=10.499))
         self.assertFalse(glove_sample_fresh(10.0, now=10.5))
         self.assertFalse(glove_sample_fresh(None, now=10.0))
+        self.assertFalse(glove_sample_fresh(0.0, now=0.1))
+
+    def test_continuous_udp_input_cannot_starve_the_control_loop(self):
+        source = Mock()
+        source.recvfrom.return_value = self.packet(), None
+        samples, stamps = receive_latest_glove_samples(source)
+        self.assertEqual(source.recvfrom.call_count, MAX_GLOVE_PACKETS_PER_POLL)
+        self.assertIn("left", samples)
+        self.assertTrue(glove_sample_fresh(stamps["left"]))
 
     def test_startup_and_stale_gate(self):
         self.assertFalse(glove_command_allowed(False, 1, 9.9, now=10.0))

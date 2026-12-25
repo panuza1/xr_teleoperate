@@ -58,7 +58,7 @@ class ConfigurationTests(unittest.TestCase):
             "network_interface": "lo", "headless": True, "sim": True,
             "ipc": True, "affinity": True, "return_arms_home_on_exit": True, "record": True,
             "h1_seated": True, "hands_only": True, "enable_real_glove": True,
-            "disable_right_ring": True, "glove_port": 5005,
+            "disable_right_ring": True, "glove_port": 5005, "quest_timeout": 0.4,
             "authorize_hardware_movement": True, "confirm_hardware_mode": "H1",
             "task_dir": "/tmp/data", "task_name": "test", "task_goal": "goal",
             "task_desc": "description", "task_steps": "one; two",

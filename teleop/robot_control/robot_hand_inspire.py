@@ -1,7 +1,6 @@
 from unitree_sdk2py.core.channel import ChannelPublisher, ChannelSubscriber, ChannelFactoryInitialize # dds
 from unitree_sdk2py.idl.unitree_go.msg.dds_ import MotorCmds_, MotorStates_                           # idl
 from unitree_sdk2py.idl.default import unitree_go_msg_dds__MotorCmd_
-from teleop.robot_control.hand_retargeting import HandRetargeting, HandType
 import numpy as np
 from enum import IntEnum
 import threading
@@ -33,12 +32,12 @@ class Inspire_Controller_DFX:
         self._state_lock = threading.Lock()
         self._stop_event = Event()
         self.hand_control_worker = None
-        if self.glove_input:
-            self.hand_retargeting = None
-        elif not self.Unit_Test:
-            self.hand_retargeting = HandRetargeting(HandType.INSPIRE_HAND)
-        else:
-            self.hand_retargeting = HandRetargeting(HandType.INSPIRE_HAND_Unit_Test)
+        self.hand_retargeting = None
+        if not self.glove_input:
+            from teleop.robot_control.hand_retargeting import HandRetargeting, HandType
+            self.hand_retargeting = HandRetargeting(
+                HandType.INSPIRE_HAND_Unit_Test if self.Unit_Test else HandType.INSPIRE_HAND
+            )
 
         # Shared Arrays for hand states (read by control_process)
         self.left_hand_state_array  = Array('d', Inspire_Num_Motors, lock=True)
@@ -114,11 +113,14 @@ class Inspire_Controller_DFX:
 
         if self.arm_stop_event is not None and self.arm_stop_event.is_set():
             self._stop_event.set()
-            return
-        if not self._stop_event.is_set():
-            if self.HandCmb_publisher.Write(self.hand_msg) is False:
-                self._stop_event.set()
-                logger_mp.error("[Inspire_Controller_DFX] DDS write failed; stopping hand publication.")
+            return False
+        if self._stop_event.is_set():
+            return False
+        if self.HandCmb_publisher.Write(self.hand_msg) is False:
+            self._stop_event.set()
+            logger_mp.error("[Inspire_Controller_DFX] DDS write failed; stopping hand publication.")
+            return False
+        return True
     
     def control_process(self, left_hand_array, right_hand_array, left_hand_state_array, right_hand_state_array,
                               dual_hand_data_lock = None, dual_hand_state_array = None, dual_hand_action_array = None, xr_motion_data_ready_in = None,
@@ -138,9 +140,8 @@ class Inspire_Controller_DFX:
                     or np.any(right_q_target < 0.0) or np.any(right_q_target > 1.0)):
                 logger_mp.error("[Inspire_Controller_DFX] Invalid measured hand state; refusing glove control.")
                 return
-            if disable_right_ring:
-                # This is a safe command target, not a synthetic sensor sample.
-                right_q_target[1] = 1.0
+            last_glove_action = np.concatenate((left_q_target, right_q_target))
+            previous_hand_fresh = (False, False)
         else:
             left_q_target = np.full(Inspire_Num_Motors, 1.0)
             right_q_target = np.full(Inspire_Num_Motors, 1.0)
@@ -156,7 +157,7 @@ class Inspire_Controller_DFX:
 
         try:
             while stop_event is None or not stop_event.is_set():
-                start_time = time.time()
+                start_time = time.monotonic()
                 if stop_event is not None and getattr(self, "arm_stop_event", None) is not None and self.arm_stop_event.is_set():
                     stop_event.set()
                     break
@@ -170,6 +171,10 @@ class Inspire_Controller_DFX:
                         stop_event.set()
                     break
                 if glove_input:
+                    if dual_hand_state_array is not None and dual_hand_action_array is not None and dual_hand_data_lock is not None:
+                        with dual_hand_data_lock:
+                            dual_hand_state_array[:] = state_data
+                            dual_hand_action_array[:] = last_glove_action
                     authorized = bool(glove_authorized_in.value) if glove_authorized_in is not None else False
                     if glove_finger_valid_in is not None and glove_updated_at_in is not None and len(glove_updated_at_in) == 2:
                         from teleop.utils.vrtrix_glove import (
@@ -179,7 +184,13 @@ class Inspire_Controller_DFX:
                             hand_fresh = tuple(glove_sample_fresh(value) for value in glove_updated_at_in[:])
                             valid_fingers = tuple(bool(value) for value in glove_finger_valid_in[:])
                             hand_values = (tuple(left_hand_array[:]), tuple(right_hand_array[:]))
+                        if not self.simulation_mode:
+                            for hand_index, target in enumerate((left_q_target, right_q_target)):
+                                if not hand_fresh[hand_index] and (previous_hand_fresh[hand_index] or not any(previous_hand_fresh)):
+                                    first = hand_index * Inspire_Num_Motors
+                                    target[:] = state_data[first:first + Inspire_Num_Motors]
                         if not authorized or not any(hand_fresh):
+                            previous_hand_fresh = (False, False)
                             if stop_event is None:
                                 time.sleep(1.0 / self.fps)
                             else:
@@ -200,15 +211,17 @@ class Inspire_Controller_DFX:
                             next_target = update_inspire_hand_target(target, bends, disabled)
                             if not getattr(self, "simulation_mode", True):
                                 # VRTRIX sends five bends, no thumb opposition measurement.
-                                next_target[5] = target[5]
+                                thumb = hand_index * Inspire_Num_Motors + 5
+                                next_target[5] = target[5] if previous_hand_fresh[hand_index] else state_data[thumb]
                             target[:] = next_target
+                        previous_hand_fresh = hand_fresh
                         action_data = np.concatenate((left_q_target, right_q_target))
-                        if dual_hand_state_array is not None and dual_hand_action_array is not None and dual_hand_data_lock is not None:
+                        if self.ctrl_dual_hand(left_q_target, right_q_target) is not False:
+                            last_glove_action = action_data
+                        if dual_hand_data_lock is not None and dual_hand_action_array is not None:
                             with dual_hand_data_lock:
-                                dual_hand_state_array[:] = state_data
-                                dual_hand_action_array[:] = action_data
-                        self.ctrl_dual_hand(left_q_target, right_q_target)
-                        delay = max(0.0, (1.0 / self.fps) - (time.time() - start_time))
+                                dual_hand_action_array[:] = last_glove_action
+                        delay = max(0.0, (1.0 / self.fps) - (time.monotonic() - start_time))
                         if stop_event is None:
                             time.sleep(delay)
                         else:
@@ -236,12 +249,12 @@ class Inspire_Controller_DFX:
                     )
                     # Keep an inactive hand at its established target.
                     action_data = np.concatenate((left_q_target, right_q_target))
-                    if dual_hand_state_array is not None and dual_hand_action_array is not None and dual_hand_data_lock is not None:
+                    if self.ctrl_dual_hand(left_q_target, right_q_target) is not False:
+                        last_glove_action = action_data
+                    if dual_hand_action_array is not None and dual_hand_data_lock is not None:
                         with dual_hand_data_lock:
-                            dual_hand_state_array[:] = state_data
-                            dual_hand_action_array[:] = action_data
-                    self.ctrl_dual_hand(left_q_target, right_q_target)
-                    delay = max(0.0, (1.0 / self.fps) - (time.time() - start_time))
+                            dual_hand_action_array[:] = last_glove_action
+                    delay = max(0.0, (1.0 / self.fps) - (time.monotonic() - start_time))
                     if stop_event is None:
                         time.sleep(delay)
                     else:
@@ -303,7 +316,7 @@ class Inspire_Controller_DFX:
                         dual_hand_action_array[:] = action_data
 
                 self.ctrl_dual_hand(left_q_target, right_q_target)
-                current_time = time.time()
+                current_time = time.monotonic()
                 time_elapsed = current_time - start_time
                 sleep_time = max(0, (1 / self.fps) - time_elapsed)
                 if stop_event is None:
@@ -349,6 +362,7 @@ class Inspire_Controller_FTP:
     def __init__(self, left_hand_array, right_hand_array, dual_hand_data_lock = None, dual_hand_state_array = None,
                        dual_hand_action_array = None, fps = 100.0, Unit_Test = False, simulation_mode = False, xr_motion_data_ready_in = None):
         logger_mp.info("Initialize Inspire_Controller_FTP...")
+        from teleop.robot_control.hand_retargeting import HandRetargeting, HandType
         from inspire_sdkpy import inspire_dds  # lazy import
         import inspire_sdkpy.inspire_hand_defaut as inspire_hand_default
         self.inspire_hand_default = inspire_hand_default

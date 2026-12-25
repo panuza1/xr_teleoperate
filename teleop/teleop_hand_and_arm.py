@@ -142,6 +142,29 @@ def h1_seated_tracking_deadline(tele_data):
                tele_data.right_controller_data_updated_at) + CONTROLLER_INPUT_TIMEOUT
 
 
+def quest_tracking_deadline(tele_data, timeout, now):
+    stamps = (tele_data.left_controller_data_updated_at, tele_data.right_controller_data_updated_at)
+    if tele_data.motion_data_ready and all(stamp is not None and stamp > 0 and 0 <= now - stamp < timeout
+                                           for stamp in stamps):
+        return min(stamps) + timeout
+    return None
+
+
+def record_color_frames(binocular, head_img, left_wrist_img, right_wrist_img):
+    colors = {}
+    if head_img is not None and head_img.bgr is not None:
+        if binocular:
+            middle = head_img.bgr.shape[1] // 2
+            colors.update(color_0=head_img.bgr[:, :middle], color_1=head_img.bgr[:, middle:])
+        else:
+            colors["color_0"] = head_img.bgr
+    wrist_index = 2 if binocular else 1
+    for index, image in enumerate((left_wrist_img, right_wrist_img), start=wrist_index):
+        if image is not None and image.bgr is not None:
+            colors[f"color_{index}"] = image.bgr
+    return colors
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     # basic control parameters
@@ -191,6 +214,8 @@ if __name__ == '__main__':
     parser.add_argument('--task-steps', type = str, default = 'step1: do this; step2: do that;', help = 'task steps for recording at json file')
 
     args = parser.parse_args()
+    if not np.isfinite(args.frequency) or args.frequency <= 0:
+        parser.error("--frequency must be finite and greater than zero")
     if not 0.01 <= args.locomotion_rpc_timeout <= 0.5:
         parser.error("--locomotion-rpc-timeout must be between 0.01 and 0.5 seconds")
     if args.sim and args.network_interface not in (None, "lo"):
@@ -234,8 +259,10 @@ if __name__ == '__main__':
         or args.input_mode != "controller" or controller_locomotion or args.hands_only
     ):
         parser.error("--quest-timeout requires stationary G1_23 controller input with arms enabled")
-    quest_tracking_started = False
-    quest_fault = False
+    defer_g1_23_start = not args.sim and args.arm == "G1_23" and not args.hands_only
+    if (args.quest_timeout is None and defer_g1_23_start and args.glove_port is not None
+            and not controller_locomotion):
+        args.quest_timeout = CONTROLLER_INPUT_TIMEOUT
     duet_sim = (
         args.sim and args.arm == "G1_23" and body_tracking_input
         and args.locomotion_input == "quest"
@@ -260,7 +287,18 @@ if __name__ == '__main__':
             if ee_ctrl is not None:
                 ee_ctrl._stop_event.set()
 
+    def on_terminate(_signum, _frame):
+        global STOP, EXIT_REASON
+        STOP = True
+        EXIT_REASON = "signal"
+        if args.arm == "G1_23" and arm_ctrl is not None:
+            arm_ctrl._stop_event.set()
+        if args.ee == "inspire_dfx" and ee_ctrl is not None:
+            ee_ctrl._stop_event.set()
+
     try:
+        import signal
+        signal.signal(signal.SIGTERM, on_terminate)
         # setup dds communication domains id
         if args.sim:
             ChannelFactoryInitialize(1, networkInterface=args.network_interface or "lo")
@@ -346,11 +384,11 @@ if __name__ == '__main__':
             elif args.arm == "H1":
                 if not args.hands_only and not args.h1_seated:
                     require_h1_low_level_mode()
-            elif not args.hands_only:
+            elif not args.hands_only and not defer_g1_23_start:
                 motion_switcher = MotionSwitcher()
                 status, result = motion_switcher.Enter_Debug_Mode()
                 debug_mode_was_entered = (
-                    status == 0 and result is not None and not result.get("name")
+                    status == 0 and isinstance(result, dict) and result.get("name") == ""
                 )
                 if debug_mode_was_entered:
                     logger_mp.info("Enter debug mode: Success")
@@ -373,6 +411,7 @@ if __name__ == '__main__':
                 simulation_mode=args.sim,
                 lowcmd_topic="rt/arm_targets" if duet_sim else None,
                 watchdog_timeout=args.quest_timeout,
+                defer_start=defer_g1_23_start or args.quest_timeout is not None,
             )
         elif args.arm == "H1_2":
             arm_ik = H1_2_ArmIK(reach_gain=args.arm_reach_gain)
@@ -496,11 +535,13 @@ if __name__ == '__main__':
 
         # record + headless / non-headless mode
         if args.record:
+            image_height, image_width = head_camera_config["image_shape"][:2]
             recorder = EpisodeWriter(task_dir = os.path.join(args.task_dir, args.task_name),
                                      task_goal = args.task_goal,
                                      task_desc = args.task_desc,
                                      task_steps = args.task_steps,
-                                     frequency = args.frequency, 
+                                     frequency = args.frequency,
+                                     image_size=[image_width // (2 if head_camera_config["binocular"] else 1), image_height],
                                      rerun_log = not args.headless)
 
         logger_mp.info("----------------------------------------------------------------")
@@ -515,8 +556,9 @@ if __name__ == '__main__':
         glove_received_at = {}
         READY = True                  # now ready to (1) enter START state
         while not START and not STOP: # wait for start or stop signal.
-            if args.h1_seated:
-                check_control_workers(arm_ctrl, ee_ctrl, require_arm_publisher=False)
+            if args.h1_seated or defer_g1_23_start or args.quest_timeout is not None:
+                check_control_workers(arm_ctrl, ee_ctrl if args.ee == "inspire_dfx" else None,
+                                      require_arm_publisher=False)
             elif not args.sim and args.arm in ("G1_23", "G1_29", "H1", "H1_2"):
                 check_control_workers(arm_ctrl, ee_ctrl if args.ee == "inspire_dfx" else None)
             if glove_socket is not None:
@@ -540,7 +582,7 @@ if __name__ == '__main__':
                 arm_ctrl.activate_seated(h1_seated_tracking_deadline(tv_wrapper.get_tele_data()))
 
         logger_mp.info("---------------------🚀start Tracking🚀-------------------------")
-        if arm_ctrl is not None:
+        if arm_ctrl is not None and arm_ctrl.publish_thread is not None and not STOP:
             arm_ctrl.speed_gradual_max()
 
         head_img = None
@@ -550,9 +592,11 @@ if __name__ == '__main__':
 
         # main loop. robot start to follow VR user's motion
         while not STOP:
-            if args.h1_seated or (not args.sim and args.arm in ("G1_23", "G1_29", "H1", "H1_2")):
-                check_control_workers(arm_ctrl, ee_ctrl if args.ee == "inspire_dfx" else None)
-            start_time = time.time()
+            if args.h1_seated or args.quest_timeout is not None or (not args.sim and args.arm in ("G1_23", "G1_29", "H1", "H1_2")):
+                pending_g1_23_start = args.arm == "G1_23" and arm_ctrl is not None and arm_ctrl.publish_thread is None
+                check_control_workers(arm_ctrl, ee_ctrl if args.ee == "inspire_dfx" else None,
+                                      require_arm_publisher=not pending_g1_23_start)
+            start_time = time.monotonic()
             # get image
             if camera_config['head_camera']['enable_zmq']:
                 if args.record or xr_need_local_img:
@@ -582,29 +626,39 @@ if __name__ == '__main__':
 
             # get xr's tele data
             tele_data = tv_wrapper.get_tele_data()
+            tracking_deadline = None
             if args.quest_timeout is not None:
-                if arm_ctrl is not None and getattr(arm_ctrl, "watchdog_fault", False):
-                    quest_fault = True
-                    EXIT_REASON = "watchdog_fault"
-                    break
-                now = time.monotonic()
-                timestamps = (
-                    tele_data.left_controller_data_updated_at,
-                    tele_data.right_controller_data_updated_at,
-                )
-                fresh = tele_data.motion_data_ready and all(
-                    stamp is not None and 0 <= now - stamp < args.quest_timeout
-                    for stamp in timestamps
-                )
-                if not fresh:
-                    if quest_tracking_started:
-                        quest_fault = True
-                        EXIT_REASON = "quest_timeout"
-                        logger_mp.error("Quest tracking lost. Stopping arm publisher.")
-                        break
+                tracking_deadline = quest_tracking_deadline(tele_data, args.quest_timeout, time.monotonic())
+                if tracking_deadline is None:
+                    if arm_ctrl.publish_thread is not None:
+                        arm_ctrl._stop_event.set()
+                        raise RuntimeError("Quest tracking lost; stopping teleoperation.")
                     time.sleep(1 / args.frequency)
                     continue
-                quest_tracking_started = True
+            if (args.arm == "G1_23" and arm_ctrl is not None
+                    and arm_ctrl.publish_thread is None and not STOP):
+                if args.input_mode == "controller" and not controller_tracking_fresh(tele_data):
+                    time.sleep(1 / args.frequency)
+                    continue
+                if not args.sim and not args.motion:
+                    motion_switcher = MotionSwitcher()
+                    status, result = motion_switcher.Enter_Debug_Mode()
+                    debug_mode_was_entered = (
+                        status == 0 and isinstance(result, dict) and result.get("name") == ""
+                    )
+                    if not debug_mode_was_entered:
+                        raise RuntimeError(f"Enter debug mode failed (status={status}, result={result}).")
+                    # The mode RPC can outlast the frame that triggered activation.
+                    tele_data = tv_wrapper.get_tele_data()
+                    if args.quest_timeout is not None:
+                        tracking_deadline = quest_tracking_deadline(tele_data, args.quest_timeout, time.monotonic())
+                        if tracking_deadline is None:
+                            raise RuntimeError("Quest tracking lost during the G1 mode switch.")
+                if not STOP:
+                    arm_ctrl.speed_gradual_max()
+                    arm_ctrl.start(tracking_deadline=tracking_deadline)
+            if STOP:
+                break
             if args.h1_seated:
                 tracking_deadline = h1_seated_tracking_deadline(tele_data)
             if glove_socket is not None:
@@ -671,17 +725,21 @@ if __name__ == '__main__':
                     START = False
                     STOP = True
                     EXIT_REASON = "controller_exit"
+                    break
 
             # get current robot state data.
-            current_lr_arm_q  = arm_ctrl.get_current_dual_arm_q() if arm_ctrl is not None else np.array([])
-            current_lr_arm_dq = arm_ctrl.get_current_dual_arm_dq() if arm_ctrl is not None else np.array([])
+            if arm_ctrl is not None and args.arm == "G1_23":
+                current_lr_arm_q, current_lr_arm_dq = arm_ctrl.get_current_dual_arm_state()
+            else:
+                current_lr_arm_q = arm_ctrl.get_current_dual_arm_q() if arm_ctrl is not None else np.array([])
+                current_lr_arm_dq = arm_ctrl.get_current_dual_arm_dq() if arm_ctrl is not None else np.array([])
 
             # solve ik using motor data and wrist pose, then use ik results to control arms.
             time_ik_start = time.time()
             if arm_ctrl is not None:
                 sol_q, sol_tauff, last_sol_q = resolve_arm_ik_target(
                 tracking_ok=(
-                    True if args.h1_seated
+                    True if args.h1_seated or tracking_deadline is not None
                     else xr_tracking_ok(
                         tele_data.left_wrist_pose,
                         tele_data.right_wrist_pose,
@@ -713,7 +771,9 @@ if __name__ == '__main__':
                 )
                 if not np.isfinite(np.asarray(sol_q, dtype=np.float64)).all() or not np.isfinite(np.asarray(sol_tauff, dtype=np.float64)).all():
                     raise RuntimeError("IK returned a non-finite arm command; stopping teleoperation.")
-                if args.h1_seated:
+                if STOP:
+                    break
+                if args.h1_seated or args.arm == "G1_23":
                     arm_ctrl.ctrl_dual_arm(sol_q, sol_tauff, tracking_deadline=tracking_deadline)
                 else:
                     arm_ctrl.ctrl_dual_arm(sol_q, sol_tauff)
@@ -781,39 +841,9 @@ if __name__ == '__main__':
                 left_arm_action = sol_q[:arm_dof]
                 right_arm_action = sol_q[arm_dof:]
                 if RECORD_RUNNING:
-                    colors = {}
+                    colors = record_color_frames(head_camera_config["binocular"], head_img,
+                                                 left_wrist_img, right_wrist_img)
                     depths = {}
-                    if camera_config['head_camera']['binocular']:
-                        if head_img is not None:
-                            colors[f"color_{0}"] = head_img.bgr[:, :camera_config['head_camera']['image_shape'][1]//2]
-                            colors[f"color_{1}"] = head_img.bgr[:, camera_config['head_camera']['image_shape'][1]//2:]
-                        else:
-                            logger_mp.warning("Head image is None!")
-                        if camera_config['left_wrist_camera']['enable_zmq']:
-                            if left_wrist_img is not None:
-                                colors[f"color_{2}"] = left_wrist_img.bgr
-                            else:
-                                logger_mp.warning("Left wrist image is None!")
-                        if camera_config['right_wrist_camera']['enable_zmq']:
-                            if right_wrist_img is not None:
-                                colors[f"color_{3}"] = right_wrist_img.bgr
-                            else:
-                                logger_mp.warning("Right wrist image is None!")
-                    else:
-                        if head_img is not None:
-                            colors[f"color_{0}"] = head_img.bgr
-                        else:
-                            logger_mp.warning("Head image is None!")
-                        if camera_config['left_wrist_camera']['enable_zmq']:
-                            if left_wrist_img is not None:
-                                colors[f"color_{1}"] = left_wrist_img.bgr
-                            else:
-                                logger_mp.warning("Left wrist image is None!")
-                        if camera_config['right_wrist_camera']['enable_zmq']:
-                            if right_wrist_img is not None:
-                                colors[f"color_{2}"] = right_wrist_img.bgr
-                            else:
-                                logger_mp.warning("Right wrist image is None!")
                     states = {
                         "left_arm": {                                                                    
                             "qpos":   left_arm_state.tolist(),    # numpy.array -> list
@@ -870,7 +900,7 @@ if __name__ == '__main__':
                     else:
                         recorder.add_item(colors=colors, depths=depths, states=states, actions=actions)
 
-            current_time = time.time()
+            current_time = time.monotonic()
             time_elapsed = current_time - start_time
             sleep_time = max(0, (1 / args.frequency) - time_elapsed)
             time.sleep(sleep_time)
@@ -908,7 +938,8 @@ if __name__ == '__main__':
 
         arm_stopped = arm_ctrl is None
         try:
-            if arm_ctrl is not None and not seated:
+            if (arm_ctrl is not None and not seated and arm_ctrl.publish_thread is not None
+                    and not arm_ctrl._stop_event.is_set()):
                 return_home = (
                     args.return_arms_home_on_exit
                     and EXIT_REASON in ("keyboard_quit", "controller_exit")
@@ -954,7 +985,7 @@ if __name__ == '__main__':
                 args.arm,
                 args.motion,
                 args.sim,
-                debug_mode_was_entered,
+                debug_mode_was_entered or getattr(motion_switcher, "debug_mode_released", False) is True,
                 arm_stopped,
             )
         except Exception as e:
@@ -1011,6 +1042,7 @@ if __name__ == '__main__':
             if recorder is not None:
                 recorder.close()
         except Exception as e:
+            EXIT_REASON = "exception"
             logger_mp.error(f"Failed to close recorder: {e}")
         logger_mp.info("✅ Finally, exiting program.")
         exit(1 if EXIT_REASON == "exception" else 0)

@@ -6,6 +6,7 @@ import socket
 import time
 
 FINGER_NAMES = ("thumb", "index", "middle", "ring", "pinky")
+MAX_GLOVE_PACKETS_PER_POLL = 128
 # Match the existing DFX controller's initialized normalized command (fully open).
 SAFE_SIM_THUMB_ROTATION = 1.0
 
@@ -56,10 +57,10 @@ def receive_latest_glove_sample(sock, updated_at=None, sample=None, now=None):
 
 
 def receive_latest_glove_samples(sock, samples=None, updated_at=None):
-    """Drain UDP and update independent latest samples and clocks per hand."""
+    """Read a bounded batch of UDP packets and update independent clocks per hand."""
     samples = {} if samples is None else dict(samples)
     updated_at = {} if updated_at is None else dict(updated_at)
-    while True:
+    for _ in range(MAX_GLOVE_PACKETS_PER_POLL):
         try:
             packet, _ = sock.recvfrom(65535)
         except BlockingIOError:
@@ -96,7 +97,7 @@ def update_glove_inputs(sock, samples, received_at, hand_arrays, finger_valid, u
 
 def glove_sample_fresh(updated_at, now=None, timeout=0.5):
     now = time.monotonic() if now is None else now
-    return updated_at is not None and 0.0 <= now - updated_at < timeout
+    return updated_at is not None and updated_at > 0.0 and 0.0 <= now - updated_at < timeout
 
 
 def glove_command_allowed(authorized, hand_code, updated_at, now=None):
